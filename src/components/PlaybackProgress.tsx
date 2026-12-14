@@ -1,0 +1,110 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import { useAppStore } from "../stores/useAppStore";
+import { usePlaybackTickStore } from "../stores/usePlaybackTickStore";
+import { formatTime } from "../utils/format";
+
+/**
+ * 独立的高频进度条组件。
+ *
+ * 严格架构边界：
+ * - 只有本组件订阅 `usePlaybackTickStore`（由 Rust `app://playback-tick` 高频驱动）；
+ * - 拖拽期间在组件内部维护局部预览进度，松手时调用 Rust `player_seek` 提交真实位置；
+ * - 主布局、侧边栏、发现页和播放队列完全不受高频 tick 重渲染影响。
+ */
+interface PlaybackProgressProps {
+  variant?: "default" | "immersive";
+}
+
+export function PlaybackProgress({ variant = "default" }: PlaybackProgressProps) {
+  const positionMs = usePlaybackTickStore((s) => s.positionMs);
+  const durationMs = usePlaybackTickStore((s) => s.durationMs);
+  const seek = useAppStore((s) => s.seek);
+
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const [dragMs, setDragMs] = useState<number | null>(null);
+  const dragMsRef = useRef<number | null>(null);
+
+  const calcPositionFromClientX = useCallback(
+    (clientX: number): number => {
+      const el = trackRef.current;
+      if (!el || durationMs <= 0) return 0;
+      const rect = el.getBoundingClientRect();
+      const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+      return Math.round(ratio * durationMs);
+    },
+    [durationMs],
+  );
+
+  const isDragging = dragMs !== null;
+
+  useEffect(() => {
+    if (!isDragging) return;
+
+    const handleMove = (event: MouseEvent) => {
+      const next = calcPositionFromClientX(event.clientX);
+      dragMsRef.current = next;
+      setDragMs(next);
+    };
+
+    const handleUp = () => {
+      const target = dragMsRef.current;
+      dragMsRef.current = null;
+      if (target !== null) {
+        // 先同步触发 seek（内部立即乐观写入目标 positionMs 并加锁过滤旧 seq），再释放本地拖拽态
+        void seek(target);
+      }
+      setDragMs(null);
+    };
+
+    window.addEventListener("mousemove", handleMove);
+    window.addEventListener("mouseup", handleUp);
+    return () => {
+      window.removeEventListener("mousemove", handleMove);
+      window.removeEventListener("mouseup", handleUp);
+    };
+  }, [isDragging, calcPositionFromClientX, seek]);
+
+  const effectiveMs = dragMs ?? positionMs;
+  const percent = durationMs > 0 ? Math.min(100, Math.max(0, (effectiveMs / durationMs) * 100)) : 0;
+
+  return (
+    <div className={`progress-row ${variant === "immersive" ? "immersive" : ""}`}>
+      <span className="progress-time">{formatTime(effectiveMs)}</span>
+
+      <div
+        ref={trackRef}
+        className={`progress-hit-area ${dragMs !== null ? "dragging" : ""}`}
+        role="slider"
+        aria-label="播放进度"
+        aria-valuemin={0}
+        aria-valuemax={durationMs}
+        aria-valuenow={effectiveMs}
+        tabIndex={0}
+        onMouseDown={(event) => {
+          if (event.button !== 0 || durationMs <= 0) return;
+          const next = calcPositionFromClientX(event.clientX);
+          dragMsRef.current = next;
+          setDragMs(next);
+        }}
+        onKeyDown={(event) => {
+          if (durationMs <= 0) return;
+          if (event.key === "ArrowRight") {
+            event.preventDefault();
+            void seek(Math.min(durationMs, effectiveMs + 5_000));
+          } else if (event.key === "ArrowLeft") {
+            event.preventDefault();
+            void seek(Math.max(0, effectiveMs - 5_000));
+          }
+        }}
+      >
+        <div className="progress-track">
+          <div className="progress-fill" style={{ width: `${percent}%` }} />
+          <div className="progress-thumb" style={{ left: `${percent}%` }} />
+        </div>
+      </div>
+
+      <span className="progress-time right">{formatTime(durationMs)}</span>
+    </div>
+  );
+}

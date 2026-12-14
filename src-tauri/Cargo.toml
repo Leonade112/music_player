@@ -1,0 +1,85 @@
+[package]
+name = "qqmusic-lite"
+version = "0.1.0"
+description = "Lightweight personal QQ Music desktop client built with Tauri v2"
+authors = ["Personal"]
+edition = "2021"
+
+[lib]
+name = "qqmusic_lite_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Step 2: 纯 Rust 音频解码、重采样、无锁缓冲、输出、实时 FFT 频谱与本地元数据解析
+symphonia = { version = "0.5", features = [
+    "flac",
+    "mp3",
+    "aac",
+    "isomp4",
+    "ogg",
+    "vorbis",
+    "wav",
+    "pcm",
+    "alac",
+] }
+rubato = "0.16"
+ringbuf = "0.4"
+cpal = "0.15"
+rustfft = "6"
+lofty = "0.22"
+crossbeam-channel = "0.5"
+base64 = "0.22"
+rfd = "0.15"
+walkdir = "2"
+
+# Step 3: 本地 SQLite 持久化（bundled 避免 Windows 缺失 sqlite3.dll）、异步网络（rustls-tls 零 OpenSSL）与签名
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "gzip",
+    "brotli",
+    "deflate",
+    "rustls-tls",
+    "cookies",
+    "socks",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-util = "0.7"
+sha1 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+
+# Step 5: QRC 逐字歌词 zlib 解压与专辑封面主色调提取
+flate2 = "1.1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# 版本严格与 Cargo.lock 中 wry 实际依赖的 webview2-com / windows-core / windows 保持主版本一致
+webview2-com = "0.39"
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Media",
+    "Storage",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_WinRT",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# Windows WASAPI 独占模式（Bit-Perfect）驱动
+wasapi = "0.18"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

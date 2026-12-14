@@ -1,0 +1,148 @@
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* 整体画布与浮岛层级（90% 中性灰白） */
+  --bg-canvas: #f3f4f6;
+  --bg-island: #ffffff;
+  --bg-floating: #ffffff;
+  --bg-overlay: rgba(255, 255, 255, 0.96);
+
+  /* 柔和交互底色（无生硬描边） */
+  --bg-tile: #e9eaeb;
+  --bg-tile-hover: #e0e2e5;
+  --bg-tile-active: #d9dce0;
+  --bg-nav-hover: rgba(17, 24, 39, 0.045);
+  --bg-nav-active: #e2e4e7;
+  --bg-soft-pill: #f2f3f5;
+  --bg-soft-pill-hover: #e7e9ec;
+  --bg-row-hover: #f5f6f8;
+  --bg-row-active: #f0f2f4;
+  --bg-input: #f2f3f5;
+  --bg-input-focus: #eaecf0;
+
+  /* 招牌翠绿（仅作点睛：播放主按钮、Tab 下划线、细微高亮） */
+  --accent: #1fd67a;
+  --accent-hover: #18c46e;
+  --accent-active: #14b062;
+  --accent-text: #16b868;
+  --accent-on-primary: #ffffff;
+  --accent-soft: rgba(31, 214, 122, 0.11);
+
+  /* 文字层次 */
+  --text-primary: #18191c;
+  --text-secondary: #606770;
+  --text-muted: #949ba5;
+
+  /* 极克制的细分割线（仅用于表头/弹层内部微妙分隔） */
+  --hairline: rgba(17, 24, 39, 0.06);
+  --hairline-strong: rgba(17, 24, 39, 0.11);
+
+  /* 漫游大卡柔和莫兰迪渐变 */
+  --roam-bg: linear-gradient(135deg, #e7f0eb 0%, #eef2f5 52%, #e9edf4 100%);
+  --roam-title: #18211d;
+  --roam-sub: #5d6a64;
+
+  /* 功能状态色 */
+  --heart-active: #ef5366;
+  --danger-hover: #e5484d;
+  --danger-fg: #ffffff;
+
+  /* 进度条与环境阴影 */
+  --track-rail: rgba(17, 24, 39, 0.09);
+  --shadow-island: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 20px rgba(15, 23, 42, 0.035);
+  --shadow-floating: 0 10px 32px rgba(15, 23, 42, 0.12), 0 2px 8px rgba(15, 23, 42, 0.06);
+  --shadow-play: 0 4px 12px rgba(31, 214, 122, 0.34);
+
+  /* 微缩音质标签 */
+  --badge-hires-fg: #b88224;
+  --badge-hires-border: rgba(184, 130, 36, 0.42);
+  --badge-hires-bg: rgba(184, 130, 36, 0.06);
+  --badge-sq-fg: #18b567;
+  --badge-sq-border: rgba(24, 181, 103, 0.42);
+  --badge-sq-bg: rgba(24, 181, 103, 0.06);
+  --badge-hq-fg: #4b7c9b;
+  --badge-hq-border: rgba(75, 124, 155, 0.38);
+  --badge-hq-bg: rgba(75, 124, 155, 0.06);
+  --badge-std-fg: #7b838e;
+  --badge-std-border: rgba(123, 131, 142, 0.35);
+  --badge-std-bg: transparent;
+
+  /* 滚动条 */
+  --scrollbar-thumb: rgba(17, 24, 39, 0.13);
+  --scrollbar-thumb-hover: rgba(17, 24, 39, 0.24);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* 深色画布与浮岛层级 */
+  --bg-canvas: #121316;
+  --bg-island: #1b1d21;
+  --bg-floating: #22252b;
+  --bg-overlay: rgba(25, 27, 32, 0.96);
+
+  /* 柔和交互底色 */
+  --bg-tile: #22252a;
+  --bg-tile-hover: #2a2e35;
+  --bg-tile-active: #323740;
+  --bg-nav-hover: rgba(255, 255, 255, 0.045);
+  --bg-nav-active: #282c33;
+  --bg-soft-pill: #25282e;
+  --bg-soft-pill-hover: #2d3139;
+  --bg-row-hover: #23262c;
+  --bg-row-active: #272b32;
+  --bg-input: #25282e;
+  --bg-input-focus: #2c3038;
+
+  /* 招牌翠绿（深色模式下更通透） */
+  --accent: #1ecc94;
+  --accent-hover: #26daa0;
+  --accent-active: #17b683;
+  --accent-text: #22d39b;
+  --accent-on-primary: #0b1913;
+  --accent-soft: rgba(30, 204, 148, 0.14);
+
+  /* 文字层次 */
+  --text-primary: #f1f3f5;
+  --text-secondary: #9ca3af;
+  --text-muted: #6c7380;
+
+  /* 极克制细线 */
+  --hairline: rgba(255, 255, 255, 0.06);
+  --hairline-strong: rgba(255, 255, 255, 0.12);
+
+  /* 漫游大卡柔和深灰莫兰迪渐变 */
+  --roam-bg: linear-gradient(135deg, #212a27 0%, #22262d 54%, #25252e 100%);
+  --roam-title: #f0f4f2;
+  --roam-sub: #95a39d;
+
+  /* 功能状态色 */
+  --heart-active: #f46478;
+  --danger-hover: #e5484d;
+  --danger-fg: #ffffff;
+
+  /* 进度条与环境阴影 */
+  --track-rail: rgba(255, 255, 255, 0.11);
+  --shadow-island: 0 2px 10px rgba(0, 0, 0, 0.26);
+  --shadow-floating: 0 14px 36px rgba(0, 0, 0, 0.48), 0 2px 10px rgba(0, 0, 0, 0.3);
+  --shadow-play: 0 4px 14px rgba(30, 204, 148, 0.28);
+
+  /* 微缩音质标签 */
+  --badge-hires-fg: #dfb059;
+  --badge-hires-border: rgba(223, 176, 89, 0.42);
+  --badge-hires-bg: rgba(223, 176, 89, 0.08);
+  --badge-sq-fg: #2ad19b;
+  --badge-sq-border: rgba(42, 209, 155, 0.4);
+  --badge-sq-bg: rgba(42, 209, 155, 0.08);
+  --badge-hq-fg: #7db4d8;
+  --badge-hq-border: rgba(125, 180, 216, 0.36);
+  --badge-hq-bg: rgba(125, 180, 216, 0.08);
+  --badge-std-fg: #9097a3;
+  --badge-std-border: rgba(144, 151, 163, 0.34);
+  --badge-std-bg: transparent;
+
+  /* 滚动条 */
+  --scrollbar-thumb: rgba(255, 255, 255, 0.13);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
+}
