@@ -82,116 +82,48 @@
 
 ## 三、 系统架构与技术栈
 
-### 架构总览
+- **Rust 唯一事实来源与高低频隔离**：播放状态、队列、凭证与偏好统一由 Rust `AppState` 持有；前端仅作轻量展示，低频状态同步与高频进度 / 频谱推送彻底隔离，零触发主列表重渲染。
+- **纯 Rust 实时音频管线**：零 HTML `<audio>`，基于 `symphonia → rubato → ringbuf → cpal / wasapi` 构建无锁音频链路，支持同采样率自动旁路、WASAPI 独占直通、余弦淡入淡出与 `rustfft` 实时频谱。
+- **关闭销毁 WebView 的极致省内存**：关闭主窗口直接销毁 WebView 释放浏览器进程内存，仅留 Rust 核心、SMTC 与全局热键常驻系统托盘后台播放，唤醒时秒级重建并无感恢复现场。
 
-本项目严格坚持 **Rust 后端为唯一事实来源（Single Source of Truth）**，并将**低频业务状态**（`app://state-changed`）与**高频帧推送**（`app://playback-tick`、`app://spectrum-frame`）彻底隔离，确保播放进度与实时频谱刷新零触发主列表或侧边栏的 React 重渲染。
-
-```mermaid
-flowchart TB
-    subgraph FE["前端展示层 (React 19 + TypeScript + Zustand)"]
-        UI["双浮岛主界面 / 沉浸全屏播放页 / 虚拟滚动列表"]
-        LowStore["useAppStore (低频快照投影)"]
-        HighStore["usePlaybackTickStore & spectrumBus (高频隔离订阅)"]
-        UI --> LowStore
-        UI --> HighStore
-    end
-
-    subgraph IPC["Tauri v2 通信与协议桥接"]
-        Cmd["Tauri Commands (invoke)"]
-        Evt["低频状态事件 / 高频进度与频谱事件"]
-        Proto["自定义协议 qmcover:// (封面本地磁盘代理)"]
-    end
-
-    subgraph CORE["Rust 核心状态与业务层 (Single Source of Truth)"]
-        State["core/state.rs (AppState 全局事实来源 + 行为追踪)"]
-        Api["api/* (zzc_sign 签名 / 扫码登录 / 推荐 / 电台 / 搜索 / 歌单 / 取流)"]
-        Lyric["lyric/* (纯 Rust QRC 3DES 解密 / 逐字解析 / 封面主色调提取)"]
-        Storage["storage/* (rusqlite WAL 持久化 / 边听边存缓存 / 下载管理)"]
-        Native["platform/* & media_controls/* (窗口销毁重建 / 托盘 / Win32 全局热键 / 独立 HWND SMTC)"]
-    end
-
-    subgraph AUDIO["纯 Rust 四段式实时音频引擎 (零 HTML audio)"]
-        Src["source.rs (本地文件 / ProgressiveCacheSource 渐进流)"]
-        Dec["decoder.rs (symphonia 解码 -> rubato 智能重采样)"]
-        Ring["ringbuf (无锁 SPSC 环形队列)"]
-        Out["output.rs (cpal 共享 / wasapi 独占 + 余弦淡入淡出 + 看门狗)"]
-        Fft["spectrum.rs (rustfft 2048 点 -> 30 柱对数频谱)"]
-        Src --> Dec --> Ring --> Out
-        Dec --> Fft
-    end
-
-    FE -- "用户操作指令" --> Cmd --> State
-    State --> Evt --> FE
-    Proto -. "零外联安全封面" .-> FE
-    State <--> Api
-    State <--> Lyric
-    State <--> Storage
-    State <--> Native
-    State -- "无阻塞控制通道" --> Src
-    Out -. "真实播放帧计数" .-> State
-    Fft -. "高频频谱帧" .-> Evt
-```
-
-### 技术栈清单
-
-| 层级 | 核心依赖 | 版本 | 用途说明 |
-| :--- | :--- | :--- | :--- |
-| **桌面框架** | Tauri / `tauri-plugin-single-instance` | `2.x` | 跨语言桌面容器、单实例保护、系统托盘、自定义协议 |
-| **前端视图** | React / TypeScript / Vite | `19.1` / `5.8` / `6.3` | 轻量极简浮岛 UI 与快速构建 |
-| **状态与列表** | Zustand / `@tanstack/react-virtual` / Lucide | `5.0` / `3.14` / `0.511` | 高低频隔离状态订阅、千首歌单虚拟滚动、线性图标 |
-| **音频解码与处理** | `symphonia` / `rubato` / `ringbuf` / `rustfft` / `lofty` | `0.5` / `0.16` / `0.4` / `6` / `0.22` | 无损解码、智能重采样、无锁缓冲、FFT 频谱、元数据 |
-| **音频输出** | `cpal` / `wasapi` | `0.15` / `0.18` | 跨平台共享输出与 Windows WASAPI 独占 Bit-Perfect |
-| **网络与异步** | `tokio` / `reqwest` (`rustls-tls`) / `sha1` | `1` / `0.12` / `0.10` | 异步并发、零 OpenSSL 依赖 HTTPS 与代理热切换 |
-| **持久化与解码** | `rusqlite` (`bundled`) / `flate2` / `image` | `0.32` / `1.1` / `0.25` | 静态内嵌 SQLite WAL 存储、QRC 解压、封面取色 |
-| **Windows 原生** | `windows` / `windows-core` / `webview2-com` | `0.62` / `0.62` / `0.39` | SMTC 媒体面板、Win32 全局热键、WebView2 低内存挂起 |
+| 层面 | 核心技术 | 职责 |
+| :--- | :--- | :--- |
+| **桌面容器** | `Tauri v2` | 窗口销毁重建、系统托盘、单实例保护与 `qmcover` 本地封面协议 |
+| **前端展示** | `React 19` · `TypeScript` · `Zustand` · `@tanstack/react-virtual` | 极简浮岛 UI、高低频隔离订阅与长歌单虚拟滚动 |
+| **音频引擎** | `symphonia` · `rubato` · `ringbuf` · `cpal` · `wasapi` · `rustfft` | 全格式解码、智能重采样、无锁缓冲、WASAPI 共享/独占与实时频谱 |
+| **网络异步** | `tokio` · `reqwest` (`rustls-tls`) | 官方签名鉴权、扫码登录、渐进式拉流与热重载代理 |
+| **存储解码** | `rusqlite` (`bundled`) · `lofty` · `flate2` · `image` | 本地 SQLite 持久化、元数据解析、QRC 逐字歌词解密与封面取色 |
+| **系统原生** | `windows` · `webview2-com` | Windows SMTC 媒体控制、Win32 全局热键与最小化低内存休眠 |
 
 <details>
-<summary><strong>展开查看核心源码目录树（src/ 与 src-tauri/src/）</strong></summary>
+<summary>查看项目目录结构</summary>
 
 ```text
 .
-├── docs/
-│   └── images/
-│       └── preview-home.png          # 主界面预览图
-├── src/                              # React + TypeScript 前端展示层
+├── docs/images/preview-home.png   # 主界面预览截图
+├── src/                           # React + TypeScript 前端展示层
 │   ├── components/
-│   │   ├── views/                    # 推荐主页、电台漫游、我喜欢、歌单/专辑/歌手详情、搜索、本地与缓存
-│   │   ├── AudioSettingsModal.tsx    # 输出设备、WASAPI 独占、网络代理与全局快捷键设置浮层
-│   │   ├── CoverImage.tsx            # qmcover 协议封面组件（支持有序备用封面降级）
-│   │   ├── CreatePlaylistModal.tsx   # 新建官方自建歌单弹窗
-│   │   ├── DragDropOverlay.tsx       # Tauri v2 原生拖拽导入覆盖层
-│   │   ├── KaraokeLyricView.tsx      # 毫秒级 QRC 逐字卡拉 OK 滚动歌词视口
-│   │   ├── LoginModal.tsx            # 微信 / 手机 QQ 官方扫码登录弹窗
-│   │   ├── NowPlayingOverlay.tsx     # 窗口级沉浸全屏播放页（封面/黑胶 + 氛围渐变）
-│   │   ├── PlaybackProgress.tsx      # 高频隔离进度条（seq 防闪回）
-│   │   ├── PlayerBar.tsx             # 右下悬浮播放控制岛
-│   │   ├── PlaylistPickerPopover.tsx # 歌单明暗归属选择浮层
-│   │   ├── QualitySelectorPopover.tsx# 音质二级选择菜单
-│   │   ├── QueueDrawer.tsx           # 播放队列抽屉
-│   │   ├── Sidebar.tsx               # 无边框左侧导航栏（支持双击歌单随机起播）
-│   │   ├── SpectrumCanvas.tsx        # 高频隔离 30 柱实时频谱画布
-│   │   ├── TitleBar.tsx              # 融合式顶栏（前进/后退、胶囊搜索、窗口控制）
-│   │   ├── TrackActionMenu.tsx       # 曲目右键/更多操作菜单与二级歌单菜单
-│   │   └── VirtualTrackList.tsx      # 虚拟滚动长列表组件
-│   ├── hooks/
-│   │   ├── useBackendSync.ts         # Tauri 事件订阅与水合同步
-│   │   └── useGlobalShortcuts.ts     # 应用内快捷键监听
-│   ├── services/bridge.ts            # Tauri invoke 强类型桥接层
-│   ├── stores/                       # 低频 useAppStore + 高频 usePlaybackTickStore / spectrumBus / useLyricStore
-│   ├── styles/                       # 浅色/深色主题变量与浮岛布局样式
-│   └── types/protocol.ts             # 前后端共享协议类型定义
-└── src-tauri/                        # 纯 Rust 后端与原生桌面集成
-    ├── Cargo.toml
-    ├── tauri.conf.json
-    └── src/
-        ├── api/                      # QQ 音乐协议签名、扫码登录、推荐、电台漫游、搜索、歌单读写、取流与封面代理
-        ├── audio/                    # 四段式纯 Rust 音频引擎（engine/source/decoder/output/spectrum/metadata）
-        ├── commands/mod.rs           # 暴露给前端的全部 Tauri Commands
-        ├── core/state.rs             # AppState 唯一事实来源、播放队列、行为反馈追踪与状态广播
-        ├── lyric/                    # QRC 自定义 3DES 解密、逐字解析、歌词获取与封面调色板提取
-        ├── media_controls/           # 独立隐藏 HWND 的 Windows SMTC 系统媒体控制
-        ├── platform/                 # 窗口销毁重建、系统托盘、WebView2 低内存优化、Win32 全局热键
-        └── storage/                  # SQLite 建表迁移、仓储接口、渐进式缓存与合规下载管理器
+│   │   ├── views/                 # 推荐主页、电台、我喜欢、歌单/专辑/歌手、搜索、本地缓存
+│   │   ├── NowPlayingOverlay.tsx  # 窗口级沉浸全屏播放页（封面/黑胶 + 氛围渐变）
+│   │   ├── KaraokeLyricView.tsx   # QRC 逐字卡拉 OK 歌词视口
+│   │   ├── PlayerBar.tsx          # 右下悬浮播放控制岛
+│   │   ├── Sidebar.tsx            # 左侧导航栏（支持双击歌单随机起播）
+│   │   ├── VirtualTrackList.tsx   # 虚拟滚动长列表
+│   │   └── ...                    # 登录、设置、音质/歌单浮层、队列抽屉、频谱画布
+│   ├── hooks/                     # 事件水合同步与应用内快捷键
+│   ├── services/bridge.ts         # Tauri invoke 强类型桥接
+│   ├── stores/                    # 低频 useAppStore 与高频进度/频谱隔离通道
+│   ├── styles/                    # 浅色/深色主题变量与浮岛布局样式
+│   └── types/protocol.ts          # 前后端共享状态协议定义
+└── src-tauri/src/                 # 纯 Rust 后端与 Windows 原生集成
+    ├── api/                       # 签名、扫码登录、推荐、电台漫游、搜索、歌单、取流与封面代理
+    ├── audio/                     # 音频总控、渐进流音源、解码重采样、WASAPI 输出与 FFT 频谱
+    ├── commands/mod.rs            # Tauri Commands 接口层
+    ├── core/state.rs              # AppState 唯一事实来源与听歌行为反馈追踪
+    ├── lyric/                     # QRC 3DES 解密、逐字解析与专辑封面主色调提取
+    ├── media_controls/            # 独立隐藏 HWND 的 Windows SMTC 系统媒体控制
+    ├── platform/                  # 窗口销毁重建、系统托盘、WebView2 低内存与 Win32 全局热键
+    └── storage/                   # SQLite 迁移仓储、边听边存缓存与合规下载管理
 ```
 
 </details>
