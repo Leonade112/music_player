@@ -248,6 +248,17 @@ impl QqMusicClient {
         no_redirect: bool,
         with_yqq_referer: bool,
     ) -> Result<reqwest::Client, String> {
+        self.custom_client_builder(timeout_secs, no_redirect, with_yqq_referer)?
+            .build()
+            .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
+    }
+
+    pub(super) fn custom_client_builder(
+        &self,
+        timeout_secs: u64,
+        no_redirect: bool,
+        with_yqq_referer: bool,
+    ) -> Result<reqwest::ClientBuilder, String> {
         let config = self.proxy_config();
         let mut builder = reqwest::Client::builder()
             .user_agent(DESKTOP_USER_AGENT)
@@ -263,9 +274,7 @@ impl QqMusicClient {
             headers.insert(REFERER, HeaderValue::from_static("https://y.qq.com/"));
             builder = builder.default_headers(headers);
         }
-        apply_proxy_to_builder(builder, &config)?
-            .build()
-            .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
+        apply_proxy_to_builder(builder, &config)
     }
 
     pub fn qimei(&self) -> &str {

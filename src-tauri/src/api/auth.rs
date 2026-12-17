@@ -6,12 +6,13 @@
 //! - 任何关闭弹窗、切换微信/QQ Tab、刷新二维码或关闭销毁 WebView 窗口的行为，
 //!   都会立刻触发 `CancellationToken::cancel()`，终止在途 HTTP 长轮询，零协程泄漏。
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
-use reqwest::header::{COOKIE, LOCATION, REFERER, SET_COOKIE};
+use reqwest::cookie::{CookieStore, Jar};
+use reqwest::header::{LOCATION, REFERER};
+use reqwest::Url;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio_util::sync::CancellationToken;
@@ -26,6 +27,8 @@ pub const EVENT_AUTH_QR_STATUS: &str = "app://auth-qr-status";
 
 const QQ_PTLOGIN_APPID: &str = "716027609";
 const QQ_OAUTH_CLIENT_ID: &str = "100497308";
+const QQ_POLL_URL: &str = "https://ssl.ptlogin2.qq.com/ptqrlogin";
+const QQ_AUTHORIZE_URL: &str = "https://graph.qq.com/oauth2.0/authorize";
 const QQ_REDIRECT_URI: &str =
     "https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https://y.qq.com/";
 const WECHAT_APPID: &str = "wx48db31d50e334801";
@@ -119,12 +122,13 @@ impl QrAuthManager {
 
         match login_type {
             LoginType::Qq => {
-                let (qr_data_url, qrsig) = fetch_qq_qr(&api_client).await?;
+                let login = QqLoginSession::new(&api_client)?;
+                let qr_data_url = fetch_qq_qr(&login.client).await?;
                 let manager = self.clone();
                 let sid = session_id.clone();
 
                 tauri::async_runtime::spawn(async move {
-                    run_qq_qr_poll_loop(sid.clone(), qrsig, cancel, app, api_client, storage).await;
+                    run_qq_qr_poll_loop(sid.clone(), login, cancel, app, api_client, storage).await;
                     manager.cancel_active(Some(&sid));
                 });
 
@@ -192,8 +196,34 @@ fn now_unix_millis() -> u128 {
 
 /* ==================== 手机 QQ 扫码登录全链路 ==================== */
 
-async fn fetch_qq_qr(api_client: &QqMusicClient) -> Result<(String, String), String> {
-    let client = build_no_redirect_client(api_client, 15)?;
+/// 一个二维码对应一个内存 Cookie 容器。刷新或切换账号时不复用旧会话。
+struct QqLoginSession {
+    client: reqwest::Client,
+    cookies: Arc<Jar>,
+}
+
+impl QqLoginSession {
+    fn new(api: &QqMusicClient) -> Result<Self, String> {
+        let cookies = Arc::new(Jar::default());
+        let client = api
+            .custom_client_builder(15, true, false)?
+            .cookie_provider(cookies.clone())
+            .build()
+            .map_err(|e| format!("初始化 QQ 扫码客户端失败: {}", e.without_url()))?;
+        Ok(Self { client, cookies })
+    }
+
+    // 从该请求实际可用的 Cookie 中读取，遵循域名、路径、Secure 和过期限制。
+    fn cookie(&self, url: &Url, name: &str) -> Option<String> {
+        let header = self.cookies.cookies(url)?;
+        header.to_str().ok()?.split(';').find_map(|pair| {
+            let (key, value) = pair.trim().split_once('=')?;
+            (key == name && !value.is_empty()).then(|| value.to_owned())
+        })
+    }
+}
+
+async fn fetch_qq_qr(client: &reqwest::Client) -> Result<String, String> {
     let rand_t = format!("0.{}", now_unix_millis() % 1_000_000_000);
 
     let resp = client
@@ -213,18 +243,11 @@ async fn fetch_qq_qr(api_client: &QqMusicClient) -> Result<(String, String), Str
         ])
         .send()
         .await
-        .map_err(|e| format!("获取 QQ 二维码失败: {e}"))?;
+        .map_err(|e| format!("获取 QQ 二维码失败: {}", e.without_url()))?;
 
     if !resp.status().is_success() {
         return Err(format!("获取 QQ 二维码失败 (HTTP {})", resp.status()));
     }
-
-    let cookies = extract_set_cookies(resp.headers());
-    let qrsig = cookies
-        .get("qrsig")
-        .cloned()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "QQ 登录响应缺少 qrsig 参数".to_string())?;
 
     let content_type = resp
         .headers()
@@ -235,33 +258,22 @@ async fn fetch_qq_qr(api_client: &QqMusicClient) -> Result<(String, String), Str
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| format!("读取 QQ 二维码图片失败: {e}"))?;
+        .map_err(|e| format!("读取 QQ 二维码图片失败: {}", e.without_url()))?;
     let (mime, _) = detect_image_mime(&bytes, &content_type);
     let qr_data_url = format!("data:{mime};base64,{}", BASE64_STANDARD.encode(&bytes));
 
-    Ok((qr_data_url, qrsig))
+    Ok(qr_data_url)
 }
 
 async fn run_qq_qr_poll_loop(
     session_id: String,
-    qrsig: String,
+    login: QqLoginSession,
     cancel: CancellationToken,
     app: AppHandle,
     api_client: QqMusicClient,
     storage: StorageDb,
 ) {
-    let Ok(client) = build_no_redirect_client(&api_client, 15) else {
-        emit_qr_status(
-            &app,
-            &session_id,
-            LoginType::Qq,
-            QrStatusKind::Error,
-            "初始化扫码客户端失败",
-        );
-        return;
-    };
-
-    let ptqrtoken = hash33(&qrsig, 0).to_string();
+    let poll_url = Url::parse(QQ_POLL_URL).expect("valid QQ poll URL");
     let mut last_status = QrStatusKind::Waiting;
 
     loop {
@@ -274,11 +286,22 @@ async fn run_qq_qr_poll_loop(
             return;
         }
 
+        let Some(qrsig) = login.cookie(&poll_url, "qrsig") else {
+            emit_qr_status(
+                &app,
+                &session_id,
+                LoginType::Qq,
+                QrStatusKind::Error,
+                "QQ 扫码会话缺失或已过期，请刷新二维码",
+            );
+            return;
+        };
+        let ptqrtoken = hash33(&qrsig, 0).to_string();
         let action = format!("0-0-{}", now_unix_millis());
-        let req = client
-            .get("https://ssl.ptlogin2.qq.com/ptqrlogin")
+        let req = login
+            .client
+            .get(poll_url.clone())
             .header(REFERER, "https://xui.ptlogin2.qq.com/")
-            .header(COOKIE, format!("qrsig={qrsig}"))
             .query(&[
                 ("u1", "https://graph.qq.com/oauth2.0/login_jump"),
                 ("ptqrtoken", ptqrtoken.as_str()),
@@ -378,7 +401,11 @@ async fn run_qq_qr_poll_loop(
                     "正在完成 QQ 授权并换取会话…",
                 );
 
-                match complete_qq_oauth_exchange(&client, &check_sig_url, &api_client).await {
+                let result = tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    res = complete_qq_oauth_exchange(&login, &check_sig_url, &api_client) => res,
+                };
+                match result {
                     Ok(cred) => {
                         finalize_login_success(
                             &app,
@@ -406,52 +433,71 @@ async fn run_qq_qr_poll_loop(
     }
 }
 
-async fn complete_qq_oauth_exchange(
-    client: &reqwest::Client,
+fn qq_callback_url(base: Option<&Url>, target: &str) -> Result<Url, String> {
+    let url = match base {
+        Some(base) => base.join(target),
+        None => Url::parse(target),
+    }
+    .map_err(|_| "QQ 登录回调地址无效".to_string())?;
+    let host = url.host_str().unwrap_or_default();
+    let trusted = ["graph.qq.com", "ptlogin2.qq.com"]
+        .iter()
+        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")));
+    if !trusted
+        || url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("QQ 登录回调地址不受信任，已停止授权".to_string());
+    }
+    Ok(url)
+}
+
+async fn confirm_qq_session(
+    login: &QqLoginSession,
     check_sig_url: &str,
-    api_client: &QqMusicClient,
-) -> Result<Credential, String> {
-    // 1. 访问 check_sig 回调并逐跳收集 p_skey 与 uin 等 Cookie
-    let mut jar: HashMap<String, String> = HashMap::new();
-    let mut current_url = check_sig_url.to_string();
-
-    for _ in 0..5 {
-        let mut req = client.get(&current_url).header(REFERER, "https://xui.ptlogin2.qq.com/");
-        if !jar.is_empty() {
-            req = req.header(COOKIE, format_cookie_jar(&jar));
-        }
-
-        let resp = req
+    authorize_url: &Url,
+) -> Result<String, String> {
+    let mut current = qq_callback_url(None, check_sig_url)?;
+    for hop in 1..=5 {
+        let resp = login
+            .client
+            .get(current.clone())
+            .header(REFERER, "https://xui.ptlogin2.qq.com/")
             .send()
             .await
-            .map_err(|e| format!("QQ check_sig 校验失败: {e}"))?;
-
-        for (k, v) in extract_set_cookies(resp.headers()) {
-            if !v.is_empty() {
-                jar.insert(k, v);
-            }
+            .map_err(|e| format!("QQ 登录回调第 {hop} 次请求失败: {}", e.without_url()))?;
+        let status = resp.status();
+        let http = status.as_u16();
+        if !status.is_success() && !status.is_redirection() {
+            return Err(format!("QQ 登录回调失败（第 {hop} 次请求，HTTP {http}）"));
         }
 
-        if jar.contains_key("p_skey") {
-            break;
+        // 轮询与回调的 Set-Cookie 已自动入库，只选授权地址可收到的票据。
+        if let Some(ticket) = login.cookie(authorize_url, "p_skey") {
+            return Ok(ticket);
         }
-
-        if resp.status().is_redirection() {
+        if status.is_redirection() {
             if let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) {
-                current_url = loc.to_string();
+                current = qq_callback_url(Some(&current), loc)?;
                 continue;
             }
         }
-        break;
+        return login.cookie(authorize_url, "skey").ok_or_else(|| {
+            format!("QQ 登录缺少有效会话票据（回调第 {hop} 次，HTTP {http}），请重新扫码")
+        });
     }
+    Err("QQ 登录回调重定向次数过多，请重新扫码".to_string())
+}
 
-    let p_skey = jar
-        .get("p_skey")
-        .or_else(|| jar.get("skey"))
-        .cloned()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "QQ 授权未返回有效会话票据，请重新扫码".to_string())?;
-
+async fn complete_qq_oauth_exchange(
+    login: &QqLoginSession,
+    check_sig_url: &str,
+    api_client: &QqMusicClient,
+) -> Result<Credential, String> {
+    let authorize_url = Url::parse(QQ_AUTHORIZE_URL).expect("valid QQ authorize URL");
+    let p_skey = confirm_qq_session(login, check_sig_url, &authorize_url).await?;
     let g_tk = hash33(&p_skey, 5381).to_string();
     let auth_time = now_unix_millis().to_string();
     let ui_id = uuid::Uuid::new_v4().to_string().to_ascii_uppercase();
@@ -461,10 +507,10 @@ async fn complete_qq_oauth_exchange(
         "https://graph.qq.com/oauth2.0/show?which=Login&display=pc&response_type=code&client_id={QQ_OAUTH_CLIENT_ID}&redirect_uri=https%3A%2F%2Fy.qq.com%2Fportal%2Fwx_redirect.html%3Flogin_type%3D1%26surl%3Dhttps%3A%2F%2Fy.qq.com%2F&state=state&display=pc&scope=get_user_info,get_app_friends"
     );
 
-    let auth_resp = client
-        .post("https://graph.qq.com/oauth2.0/authorize")
+    let auth_resp = login
+        .client
+        .post(authorize_url)
         .header(REFERER, referer)
-        .header(COOKIE, format_cookie_jar(&jar))
         .form(&[
             ("response_type", "code"),
             ("client_id", QQ_OAUTH_CLIENT_ID),
@@ -482,7 +528,7 @@ async fn complete_qq_oauth_exchange(
         ])
         .send()
         .await
-        .map_err(|e| format!("请求 QQ OAuth2 授权失败: {e}"))?;
+        .map_err(|e| format!("请求 QQ OAuth2 授权失败: {}", e.without_url()))?;
 
     let location = auth_resp
         .headers()
@@ -858,27 +904,6 @@ async fn finalize_login_success(
 
 /* ==================== 解析辅助函数（纯函数 + 单元测试） ==================== */
 
-fn extract_set_cookies(headers: &reqwest::header::HeaderMap) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for val in headers.get_all(SET_COOKIE) {
-        if let Ok(s) = val.to_str() {
-            if let Some(first_pair) = s.split(';').next() {
-                if let Some((k, v)) = first_pair.split_once('=') {
-                    map.insert(k.trim().to_string(), v.trim().to_string());
-                }
-            }
-        }
-    }
-    map
-}
-
-fn format_cookie_jar(jar: &HashMap<String, String>) -> String {
-    jar.iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
 fn extract_query_param(url: &str, key: &str) -> Option<String> {
     let query = url.split_once('?')?.1.split('#').next().unwrap_or("");
     for pair in query.split('&') {
@@ -978,6 +1003,104 @@ fn parse_wechat_poll(body: &str) -> (Option<i32>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn qq_test_session() -> QqLoginSession {
+        use crate::api::client::{NetworkProxyConfig, NetworkProxyMode};
+
+        let config = NetworkProxyConfig {
+            mode: NetworkProxyMode::Direct,
+            ..Default::default()
+        };
+        let api = QqMusicClient::new(String::new(), String::new(), config).unwrap();
+        QqLoginSession::new(&api).unwrap()
+    }
+
+    #[tokio::test]
+    async fn qq_poll_cookie_survives_reading_body_and_reaches_callback() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        // 仅本机模拟轮询和回调，只有轮询响应设置 Cookie。
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut received = false;
+            for step in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let lines = BufReader::new(&stream).lines().map(Result::unwrap);
+                for line in lines.take_while(|line| !line.is_empty()) {
+                    if step == 1 && line.eq_ignore_ascii_case("cookie: session=test") {
+                        received = true;
+                    }
+                }
+                let header = if step == 0 {
+                    "Set-Cookie: session=test; Path=/; HttpOnly\r\n"
+                } else {
+                    ""
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\n{header}Content-Length: 2\r\nConnection: close\r\n\r\nok"
+                )
+                .unwrap();
+            }
+            received
+        });
+        let client = qq_test_session().client;
+        for path in ["/poll", "/callback"] {
+            let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(resp.text().await.unwrap(), "ok");
+        }
+        assert!(server.join().unwrap(), "poll cookie missing from callback");
+    }
+
+    #[test]
+    fn qq_cookies_obey_scope_expiry_and_session_boundaries() {
+        let login = qq_test_session();
+        let poll = Url::parse(QQ_POLL_URL).unwrap();
+        let auth = Url::parse(QQ_AUTHORIZE_URL).unwrap();
+        let callback = Url::parse("https://ssl.ptlogin2.graph.qq.com/check_sig").unwrap();
+        login
+            .cookies
+            .add_cookie_str("qrsig=qr; Path=/; Secure", &poll);
+        login
+            .cookies
+            .add_cookie_str("skey=poll==; Domain=.qq.com; Path=/; HttpOnly", &poll);
+        assert_eq!(login.cookie(&poll, "qrsig").as_deref(), Some("qr"));
+        assert_eq!(login.cookie(&auth, "qrsig"), None);
+        assert_eq!(login.cookie(&auth, "skey").as_deref(), Some("poll=="));
+        assert_eq!(qq_test_session().cookie(&auth, "skey"), None);
+
+        login
+            .cookies
+            .add_cookie_str("p_skey=other; Domain=graph.qq.com; Path=/other", &callback);
+        assert_eq!(login.cookie(&auth, "p_skey"), None);
+        login.cookies.add_cookie_str(
+            "p_skey=confirmed; Domain=graph.qq.com; Path=/; Secure",
+            &callback,
+        );
+        assert_eq!(login.cookie(&auth, "p_skey").as_deref(), Some("confirmed"));
+        login
+            .cookies
+            .add_cookie_str("p_skey=; Domain=graph.qq.com; Path=/; Max-Age=0", &callback);
+        assert_eq!(login.cookie(&auth, "p_skey"), None);
+    }
+
+    #[test]
+    fn qq_callback_resolves_relative_redirects_and_rejects_untrusted_targets() {
+        let start = qq_callback_url(None, "https://ssl.ptlogin2.graph.qq.com/check_sig").unwrap();
+        let next = qq_callback_url(Some(&start), "/next").unwrap();
+        assert_eq!(next.as_str(), "https://ssl.ptlogin2.graph.qq.com/next");
+        for url in [
+            "//evilgraph.qq.com",
+            "http://graph.qq.com",
+            "https://graph.qq.com.example.org/",
+            "https://example.org@graph.qq.com",
+            "https://graph.qq.com:8000",
+        ] {
+            assert!(qq_callback_url(Some(&start), url).is_err());
+        }
+    }
 
     #[test]
     fn parses_qq_ptui_cb_responses() {
