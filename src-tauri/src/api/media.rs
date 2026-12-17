@@ -185,6 +185,16 @@ fn evkey_standard_specs_for(requested: QualityLevel, hints: TrackQualityHints) -
     quality_specs_for(effective_req, hints)
 }
 
+/// 由 `CgiGetTrackInfo` 返回的补全曲目元数据（含真实 `media_mid`、音质大小、高潮起始点与官方全曲响度）
+#[derive(Debug, Clone, Default)]
+pub struct TrackEnrichmentInfo {
+    pub media_mid: String,
+    pub hints: TrackQualityHints,
+    pub chorus_start_ms: Option<u64>,
+    pub volume_gain: Option<f32>,
+    pub volume_peak: Option<f32>,
+    pub volume_lra: Option<f32>,
+}
 #[derive(Default)]
 struct VkeyPassOutcome {
     candidates: Vec<ResolvedMediaCandidate>,
@@ -244,9 +254,9 @@ pub async fn resolve_official_media_candidates(
         .is_none_or(|m| m == trimmed_mid);
 
     if !saw_auth_expired && missing_distinct_media_mid {
-        if let Some((real_media_mid, resolved_hints)) =
-            fetch_track_file_info(api_client, credential, trimmed_mid).await
-        {
+        if let Some(info) = fetch_track_enrichment_info(api_client, credential, trimmed_mid).await {
+            let real_media_mid = info.media_mid;
+            let resolved_hints = info.hints;
             let media_mid_changed = !real_media_mid.is_empty() && real_media_mid != initial_media_mid;
             let hints_newly_available = hints.size_flac.is_none()
                 && hints.size_320.is_none()
@@ -425,53 +435,77 @@ async fn resolve_vkey_pass(
     outcome
 }
 
-/// 通过 `music.trackInfo.UniformRuleCtrl.CgiGetTrackInfo` 获取真实 `tracks[0].file.media_mid` 与音质文件大小
-async fn fetch_track_file_info(
+/// 通过 `music.trackInfo.UniformRuleCtrl.CgiGetTrackInfo` 获取真实 `media_mid`、音质大小、
+/// 高潮起始点（`file.b_30s` / `file.try_begin`）与官方全曲响度（`volume.gain` / `peak` / `lra`）
+pub async fn fetch_track_enrichment_info(
     api_client: &QqMusicClient,
     credential: Option<&Credential>,
     song_mid: &str,
-) -> Option<(String, TrackQualityHints)> {
+) -> Option<TrackEnrichmentInfo> {
+    let trimmed = song_mid.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
     let payload = json!({
         "comm": api_client.build_auth_comm(credential),
         "req_0": {
             "module": "music.trackInfo.UniformRuleCtrl",
             "method": "CgiGetTrackInfo",
             "param": {
-                "mids": [song_mid],
+                "mids": [trimmed],
                 "types": [0],
             }
         }
     });
 
     let raw = api_client.post_musicu_u6(&payload, credential).await.ok()?;
-    let parsed = parse_track_info_file(&raw.json);
-    if let Some((ref mm, ref hints)) = parsed {
+    let parsed = parse_track_enrichment_info(&raw.json);
+    if let Some(ref info) = parsed {
         eprintln!(
-            "[api/media] CgiGetTrackInfo media_mid_changed={} hints=(hires={:?}, flac={:?}, 320={:?}, 128={:?})",
-            mm != song_mid,
-            hints.size_hires,
-            hints.size_flac,
-            hints.size_320,
-            hints.size_128
+            "[api/media] CgiGetTrackInfo media_mid_changed={} chorus_ms={:?} vol_gain={:?} vol_peak={:?}",
+            !info.media_mid.is_empty() && info.media_mid != trimmed,
+            info.chorus_start_ms,
+            info.volume_gain,
+            info.volume_peak
         );
     }
     parsed
 }
 
-fn parse_track_info_file(root: &Value) -> Option<(String, TrackQualityHints)> {
+fn parse_track_enrichment_info(root: &Value) -> Option<TrackEnrichmentInfo> {
     let track = root
         .pointer("/req_0/data/tracks/0")
         .or_else(|| root.pointer("/req_0/data/track_info"))?;
-    let file = track.get("file")?;
-    let media_mid = first_str(&[file.get("media_mid"), track.get("strMediaMid")])
-        .unwrap_or_default();
+    let file = track.get("file");
+    let media_mid = first_str(&[
+        file.and_then(|f| f.get("media_mid")),
+        track.get("strMediaMid"),
+    ])
+    .unwrap_or_default();
     let hints = TrackQualityHints {
-        size_hires: file.get("size_hires").and_then(Value::as_u64),
-        size_flac: file.get("size_flac").and_then(Value::as_u64),
-        size_320: file.get("size_320mp3").and_then(Value::as_u64),
-        size_128: file.get("size_128mp3").and_then(Value::as_u64),
+        size_hires: file.and_then(|f| f.get("size_hires")).and_then(Value::as_u64),
+        size_flac: file.and_then(|f| f.get("size_flac")).and_then(Value::as_u64),
+        size_320: file.and_then(|f| f.get("size_320mp3")).and_then(Value::as_u64),
+        size_128: file.and_then(|f| f.get("size_128mp3")).and_then(Value::as_u64),
     };
-    Some((media_mid, hints))
+    let duration_ms = track
+        .get("interval")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        })
+        .unwrap_or(0)
+        .saturating_mul(1_000);
+    let chorus_start_ms = parse_chorus_start_ms(track, duration_ms);
+    let (volume_gain, volume_peak, volume_lra) = parse_volume_meta(track);
+    Some(TrackEnrichmentInfo {
+        media_mid,
+        hints,
+        chorus_start_ms,
+        volume_gain,
+        volume_peak,
+        volume_lra,
+    })
 }
 
 /// 逐档尝试候选 URL（含主/备 HTTPS CDN），跳过任何 404 / 403 / 空流，返回首个真正 HTTP 200 可播放的音频流
@@ -986,6 +1020,10 @@ pub fn parse_qq_song(raw: &Value, liked_mids: &HashSet<String>) -> Option<TrackS
         QualityLevel::Standard
     };
 
+    let duration_ms = interval_secs * 1_000;
+    let chorus_start_ms = parse_chorus_start_ms(node, duration_ms);
+    let (volume_gain, volume_peak, volume_lra) = parse_volume_meta(node);
+
     let cover_url = album_mid.as_deref().and_then(|m| album_cover_url(m, 300));
     let (accent_a, accent_b) =
         ACCENT_PALETTE[(fnv1a_64(song_mid.as_bytes()) as usize) % ACCENT_PALETTE.len()];
@@ -995,7 +1033,7 @@ pub fn parse_qq_song(raw: &Value, liked_mids: &HashSet<String>) -> Option<TrackS
         title,
         artist,
         album,
-        duration_ms: interval_secs * 1_000,
+        duration_ms,
         quality_tag,
         cover_accent: accent_a.to_string(),
         cover_accent_secondary: accent_b.to_string(),
@@ -1019,7 +1057,43 @@ pub fn parse_qq_song(raw: &Value, liked_mids: &HashSet<String>) -> Option<TrackS
         size_flac: has_file_info.then_some(size_flac_val),
         size_320: has_file_info.then_some(size_320_val),
         size_128: has_file_info.then_some(size_128_val),
+        chorus_start_ms,
+        volume_gain,
+        volume_peak,
+        volume_lra,
     })
+}
+
+/// 解析官方副歌/高潮起始时间戳（毫秒）：优先 `file.b_30s`，次选 `file.try_begin`
+pub fn parse_chorus_start_ms(node: &Value, duration_ms: u64) -> Option<u64> {
+    let b_30s = read_u64(node, "/file/b_30s").max(read_u64(node, "/b_30s"));
+    if b_30s > 0 && (duration_ms == 0 || b_30s < duration_ms) {
+        return Some(b_30s);
+    }
+    let try_begin = read_u64(node, "/file/try_begin").max(read_u64(node, "/try_begin"));
+    if try_begin > 0 && (duration_ms == 0 || try_begin < duration_ms) {
+        return Some(try_begin);
+    }
+    None
+}
+
+/// 解析 QQ 音乐官方全曲响度元数据 `volume: { gain, peak, lra }`（`gain` 参考基准 -18.0 LUFS）
+pub fn parse_volume_meta(node: &Value) -> (Option<f32>, Option<f32>, Option<f32>) {
+    let Some(vol) = node.get("volume").and_then(Value::as_object) else {
+        return (None, None, None);
+    };
+    let read_f32 = |key: &str| -> Option<f32> {
+        vol.get(key).and_then(|v| {
+            v.as_f64()
+                .map(|f| f as f32)
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f32>().ok()))
+        })
+    };
+
+    let gain = read_f32("gain").filter(|v| v.is_finite() && (-40.0..=30.0).contains(v));
+    let peak = read_f32("peak").filter(|v| v.is_finite() && (0.001..=4.0).contains(v));
+    let lra = read_f32("lra").filter(|v| v.is_finite() && (0.0..=60.0).contains(v));
+    (gain, peak, lra)
 }
 
 fn first_str(candidates: &[Option<&Value>]) -> Option<String> {
@@ -1235,26 +1309,62 @@ mod tests {
                 "data": {
                     "tracks": [{
                         "mid": "002DQgKE280pZ0",
+                        "interval": 240,
                         "file": {
                             "media_mid": "001REALMEDIAMID",
                             "size_hires": 0,
                             "size_flac": 31000000,
                             "size_320mp3": 10200000,
-                            "size_128mp3": 4100000
+                            "size_128mp3": 4100000,
+                            "b_30s": 76000,
+                            "try_begin": 62000
+                        },
+                        "volume": {
+                            "gain": -6.2,
+                            "peak": 0.98,
+                            "lra": 7.5
                         }
                     }]
                 }
             }
         });
-        let (media_mid, hints) = parse_track_info_file(&sample).expect("track info");
-        assert_eq!(media_mid, "001REALMEDIAMID");
-        assert_eq!(hints.size_hires, Some(0));
-        assert_eq!(hints.size_flac, Some(31000000));
-        assert_eq!(hints.size_320, Some(10200000));
-        assert_eq!(hints.size_128, Some(4100000));
+        let info = parse_track_enrichment_info(&sample).expect("track info");
+        assert_eq!(info.media_mid, "001REALMEDIAMID");
+        assert_eq!(info.hints.size_hires, Some(0));
+        assert_eq!(info.hints.size_flac, Some(31000000));
+        assert_eq!(info.hints.size_320, Some(10200000));
+        assert_eq!(info.hints.size_128, Some(4100000));
+        assert_eq!(info.chorus_start_ms, Some(76_000));
+        assert!((info.volume_gain.unwrap() - (-6.2)).abs() < 0.001);
+        assert!((info.volume_peak.unwrap() - 0.98).abs() < 0.001);
+        assert!((info.volume_lra.unwrap() - 7.5).abs() < 0.001);
 
         let guid = fresh_decimal_guid();
         assert_eq!(guid.len(), 10);
         assert!(guid.chars().all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn chorus_start_ms_respects_b30s_priority_try_begin_fallback_and_bounds() {
+        let with_both = json!({
+            "file": { "b_30s": 76000, "try_begin": 51000 }
+        });
+        assert_eq!(parse_chorus_start_ms(&with_both, 240_000), Some(76_000));
+
+        let fallback_try = json!({
+            "file": { "b_30s": 0, "try_begin": 51000 }
+        });
+        assert_eq!(parse_chorus_start_ms(&fallback_try, 240_000), Some(51_000));
+
+        // 超过歌曲总时长时应视为无效并回退
+        let out_of_range = json!({
+            "file": { "b_30s": 300_000, "try_begin": 48_000 }
+        });
+        assert_eq!(parse_chorus_start_ms(&out_of_range, 240_000), Some(48_000));
+
+        let none_valid = json!({
+            "file": { "b_30s": 0, "try_begin": 0 }
+        });
+        assert_eq!(parse_chorus_start_ms(&none_valid, 240_000), None);
     }
 }

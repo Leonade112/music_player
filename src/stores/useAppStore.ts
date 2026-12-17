@@ -11,6 +11,7 @@ import type {
   CoverPalette,
   DownloadStatusEvent,
   GlobalHotkeysState,
+  LoudnessNormConfig,
   NetworkProxyConfig,
   PlayMode,
   PlaylistSummary,
@@ -20,6 +21,7 @@ import type {
   RoamDiscoveryMode,
   ThemeMode,
   ToastKind,
+  TrackFadeConfig,
   TrackSummary,
   UiRoute,
 } from "../types/protocol";
@@ -59,6 +61,20 @@ const DEFAULT_PIPELINE_INFO: AudioPipelineInfo = {
   resampled: false,
   fallbackReason: null,
   lastError: null,
+  loudnessNormEnabled: false,
+  loudnessTargetLufs: -14.0,
+  normGainDb: null,
+  normSource: "off",
+};
+
+const DEFAULT_LOUDNESS_NORM: LoudnessNormConfig = {
+  enabled: false,
+  targetLufs: -14.0,
+};
+
+const DEFAULT_TRACK_FADE: TrackFadeConfig = {
+  enabled: true,
+  durationMs: 1_000,
 };
 
 const DEFAULT_AUTH_STATE: AuthStateSnapshot = {
@@ -200,6 +216,9 @@ interface AppStoreState {
   showLyricTrans: boolean;
   showLyricRoma: boolean;
   networkProxy: NetworkProxyConfig;
+  loudnessNorm: LoudnessNormConfig;
+  trackFade: TrackFadeConfig;
+  showChorusMarker: boolean;
   globalHotkeys: GlobalHotkeysState;
   activeRadio: ActiveRadioSession | null;
   roamDiscoveryMode: RoamDiscoveryMode;
@@ -210,7 +229,7 @@ interface AppStoreState {
   localSubView: LocalSubView;
   queueDrawerOpen: boolean;
   nowPlayingOpen: boolean;
-  audioSettingsOpen: boolean;
+  settingsOpen: boolean;
   loginModalOpen: boolean;
   audioDevices: AudioDeviceInfo[];
   importingLocal: boolean;
@@ -292,6 +311,9 @@ interface AppStoreState {
 
   refreshAudioDevices: () => Promise<void>;
   setAudioOutputConfig: (config: AudioOutputConfig) => Promise<void>;
+  setLoudnessNormConfig: (config: LoudnessNormConfig) => Promise<void>;
+  setTrackFadeConfig: (config: TrackFadeConfig) => Promise<void>;
+  setShowChorusMarker: (enabled: boolean) => Promise<void>;
   importLocalFiles: () => Promise<number>;
   importLocalFolder: () => Promise<number>;
   importLocalPaths: (paths: string[]) => Promise<number>;
@@ -319,8 +341,8 @@ interface AppStoreState {
   toggleQueueDrawer: () => void;
   setNowPlayingOpen: (open: boolean) => void;
   toggleNowPlayingOpen: () => void;
-  setAudioSettingsOpen: (open: boolean) => void;
-  toggleAudioSettingsOpen: () => void;
+  setSettingsOpen: (open: boolean) => void;
+  toggleSettingsOpen: () => void;
   setLoginModalOpen: (open: boolean) => void;
   setSearchQuery: (query: string) => void;
   submitSearch: (query?: string) => Promise<void>;
@@ -365,6 +387,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   showLyricTrans: true,
   showLyricRoma: false,
   networkProxy: DEFAULT_NETWORK_PROXY,
+  loudnessNorm: DEFAULT_LOUDNESS_NORM,
+  trackFade: DEFAULT_TRACK_FADE,
+  showChorusMarker: true,
   globalHotkeys: DEFAULT_GLOBAL_HOTKEYS,
   activeRadio: null,
   roamDiscoveryMode: "pureDiscovery",
@@ -374,7 +399,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   localSubView: null,
   queueDrawerOpen: false,
   nowPlayingOpen: false,
-  audioSettingsOpen: false,
+  settingsOpen: false,
   loginModalOpen: false,
   audioDevices: [],
   importingLocal: false,
@@ -450,6 +475,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         showLyricTrans: snapshot.showLyricTrans ?? true,
         showLyricRoma: snapshot.showLyricRoma ?? false,
         networkProxy: snapshot.networkProxy ?? DEFAULT_NETWORK_PROXY,
+        loudnessNorm: snapshot.loudnessNorm ?? DEFAULT_LOUDNESS_NORM,
+        trackFade: snapshot.trackFade ?? DEFAULT_TRACK_FADE,
+        showChorusMarker: snapshot.showChorusMarker ?? true,
         globalHotkeys: snapshot.globalHotkeys ?? DEFAULT_GLOBAL_HOTKEYS,
         activeRadio: snapshot.activeRadio ?? null,
         roamDiscoveryMode: snapshot.roamDiscoveryMode ?? "pureDiscovery",
@@ -1067,6 +1095,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     get().applySnapshot(snapshot, false);
   },
 
+  setLoudnessNormConfig: async (config) => {
+    if (!isTauriRuntime()) return;
+    const snapshot = await backendBridge.audioSetLoudnessConfig(config);
+    get().applySnapshot(snapshot, false);
+  },
+
+  setTrackFadeConfig: async (config) => {
+    if (!isTauriRuntime()) return;
+    const snapshot = await backendBridge.audioSetTrackFadeConfig(config);
+    get().applySnapshot(snapshot, false);
+  },
+
+  setShowChorusMarker: async (enabled) => {
+    if (!isTauriRuntime()) return;
+    const snapshot = await backendBridge.appSetShowChorusMarker(enabled);
+    get().applySnapshot(snapshot, false);
+  },
+
   importLocalFiles: async () => {
     if (!isTauriRuntime() || get().importingLocal) return 0;
     set({ importingLocal: true, lastImportMessage: null });
@@ -1248,8 +1294,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   toggleQueueDrawer: () => set((s) => ({ queueDrawerOpen: !s.queueDrawerOpen })),
   setNowPlayingOpen: (open) => set({ nowPlayingOpen: open }),
   toggleNowPlayingOpen: () => set((s) => ({ nowPlayingOpen: !s.nowPlayingOpen })),
-  setAudioSettingsOpen: (open) => set({ audioSettingsOpen: open }),
-  toggleAudioSettingsOpen: () => set((s) => ({ audioSettingsOpen: !s.audioSettingsOpen })),
+  setSettingsOpen: (open) => set({ settingsOpen: open }),
+  toggleSettingsOpen: () => set((s) => ({ settingsOpen: !s.settingsOpen })),
   setLoginModalOpen: (loginModalOpen) => set({ loginModalOpen }),
   setSearchQuery: (searchQuery) => {
     if (searchQuery.trim() === "") {

@@ -20,11 +20,26 @@ Thumbs.db
 !.vscode/extensions.json
 .idea
 
-# Local databases & secrets
+# Local databases, caches & secrets
 *.db
 *.db-wal
 *.db-shm
 *.sqlite
 *.sqlite3
+*.part
+*.audio
 .env
 .env.*
+
+# Release packaging & accidental local binaries/audio
+release-assets/
+*.exe
+*.msi
+*.zip
+*.flac
+*.mp3
+*.wav
+*.m4a
+*.ogg
+*.mflac
+*.mgg

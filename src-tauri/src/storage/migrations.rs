@@ -2,7 +2,7 @@
 
 use rusqlite::Connection;
 
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS app_settings (
@@ -145,6 +145,16 @@ CREATE TABLE IF NOT EXISTS radio_seen_history (
 CREATE INDEX IF NOT EXISTS idx_radio_seen_history_at ON radio_seen_history(seen_at DESC);
 "#;
 
+const MIGRATION_V6: &str = r#"
+CREATE TABLE IF NOT EXISTS track_loudness (
+    track_key TEXT PRIMARY KEY,
+    integrated_lufs REAL NOT NULL,
+    sample_peak REAL NOT NULL,
+    source TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+"#;
+
 pub fn run_migrations(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -180,6 +190,11 @@ pub fn run_migrations(conn: &Connection) -> Result<(), String> {
     if current_version < 5 {
         conn.execute_batch(MIGRATION_V5)
             .map_err(|e| format!("执行 SQLite 迁移 v5 失败: {e}"))?;
+    }
+
+    if current_version < 6 {
+        conn.execute_batch(MIGRATION_V6)
+            .map_err(|e| format!("执行 SQLite 迁移 v6 失败: {e}"))?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(|e| format!("更新 SQLite user_version 失败: {e}"))?;
     }

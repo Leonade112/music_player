@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::api::client::NetworkProxyConfig;
 use crate::api::credential::{Credential, LoginType, StoredCredentialRecord};
 use crate::audio::engine::AudioOutputConfig;
+use crate::audio::loudness::{LoudnessNormConfig, DEFAULT_TARGET_LUFS};
+use crate::audio::output::{TrackFadeConfig, DEFAULT_TRACK_FADE_MS};
 use crate::core::state::{
     PlayMode, QualityLevel, ThemeMode, TrackSourceKind, TrackSummary, WindowGeometry,
 };
@@ -37,6 +39,11 @@ const KEY_NETWORK_PROXY: &str = "network_proxy_config";
 const KEY_GLOBAL_HOTKEYS_ENABLED: &str = "global_hotkeys_enabled";
 const KEY_GLOBAL_HOTKEYS_BINDINGS: &str = "global_hotkeys_bindings";
 const KEY_ROAM_DISCOVERY_MODE: &str = "roam_discovery_mode";
+const KEY_LOUDNESS_NORM_ENABLED: &str = "loudness_norm_enabled";
+const KEY_LOUDNESS_TARGET_LUFS: &str = "loudness_target_lufs";
+const KEY_SHOW_CHORUS_MARKER: &str = "show_chorus_marker";
+const KEY_TRACK_FADE_ENABLED: &str = "track_fade_enabled";
+const KEY_TRACK_FADE_MS: &str = "track_fade_ms";
 
 const QUICK_SKIP_COOLDOWN_SECS: i64 = 30 * 24 * 60 * 60;
 const FEEDBACK_DECAY_HALF_LIFE_DAYS: f64 = 14.0;
@@ -145,6 +152,16 @@ pub struct DownloadedTrackRecord {
     pub track: TrackSummary,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackLoudnessRecord {
+    pub track_key: String,
+    pub integrated_lufs: f32,
+    pub sample_peak: f32,
+    pub source: String,
+    pub updated_at: i64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PersistedPreferences {
     pub theme: Option<ThemeMode>,
@@ -160,6 +177,9 @@ pub struct PersistedPreferences {
     pub global_hotkeys_enabled: Option<bool>,
     pub global_hotkeys_bindings: Option<GlobalHotkeyBindings>,
     pub roam_discovery_mode: Option<RoamDiscoveryMode>,
+    pub loudness_norm: Option<LoudnessNormConfig>,
+    pub show_chorus_marker: Option<bool>,
+    pub track_fade: Option<TrackFadeConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -273,6 +293,23 @@ impl StorageDb {
         let roam_discovery_mode = self
             .get_setting(KEY_ROAM_DISCOVERY_MODE)?
             .and_then(|v| serde_json::from_str::<RoamDiscoveryMode>(&v).ok());
+        let loudness_enabled = self
+            .get_setting(KEY_LOUDNESS_NORM_ENABLED)?
+            .and_then(|v| v.parse::<bool>().ok());
+        let loudness_target = self
+            .get_setting(KEY_LOUDNESS_TARGET_LUFS)?
+            .and_then(|v| v.parse::<f32>().ok());
+        let loudness_norm = if loudness_enabled.is_some() || loudness_target.is_some() {
+            Some(
+                LoudnessNormConfig {
+                    enabled: loudness_enabled.unwrap_or(false),
+                    target_lufs: loudness_target.unwrap_or(DEFAULT_TARGET_LUFS),
+                }
+                .sanitized(),
+            )
+        } else {
+            None
+        };
 
         Ok(PersistedPreferences {
             theme,
@@ -288,6 +325,37 @@ impl StorageDb {
             global_hotkeys_enabled,
             global_hotkeys_bindings,
             roam_discovery_mode,
+            loudness_norm,
+            show_chorus_marker: self
+                .get_setting(KEY_SHOW_CHORUS_MARKER)?
+                .and_then(|s| match s.trim() {
+                    "true" | "1" => Some(true),
+                    "false" | "0" => Some(false),
+                    _ => None,
+                }),
+            track_fade: {
+                let enabled_opt = self
+                    .get_setting(KEY_TRACK_FADE_ENABLED)?
+                    .and_then(|s| match s.trim() {
+                        "true" | "1" => Some(true),
+                        "false" | "0" => Some(false),
+                        _ => None,
+                    });
+                let ms_opt = self
+                    .get_setting(KEY_TRACK_FADE_MS)?
+                    .and_then(|s| s.trim().parse::<u32>().ok());
+                if enabled_opt.is_some() || ms_opt.is_some() {
+                    Some(
+                        TrackFadeConfig {
+                            enabled: enabled_opt.unwrap_or(true),
+                            duration_ms: ms_opt.unwrap_or(DEFAULT_TRACK_FADE_MS),
+                        }
+                        .sanitized(),
+                    )
+                } else {
+                    None
+                }
+            },
         })
     }
 
@@ -353,6 +421,89 @@ impl StorageDb {
     pub fn save_roam_discovery_mode(&self, mode: RoamDiscoveryMode) -> Result<(), String> {
         let json = serde_json::to_string(&mode).map_err(|e| e.to_string())?;
         self.set_setting(KEY_ROAM_DISCOVERY_MODE, &json)
+    }
+
+    pub fn save_loudness_norm_config(&self, config: LoudnessNormConfig) -> Result<(), String> {
+        let clean = config.sanitized();
+        self.set_setting(
+            KEY_LOUDNESS_NORM_ENABLED,
+            if clean.enabled { "true" } else { "false" },
+        )?;
+        self.set_setting(KEY_LOUDNESS_TARGET_LUFS, &format!("{:.1}", clean.target_lufs))
+    }
+
+    pub fn save_show_chorus_marker(&self, enabled: bool) -> Result<(), String> {
+        self.set_setting(
+            KEY_SHOW_CHORUS_MARKER,
+            if enabled { "true" } else { "false" },
+        )
+    }
+
+    pub fn save_track_fade_config(&self, config: TrackFadeConfig) -> Result<(), String> {
+        let clean = config.sanitized();
+        self.set_setting(
+            KEY_TRACK_FADE_ENABLED,
+            if clean.enabled { "true" } else { "false" },
+        )?;
+        self.set_setting(KEY_TRACK_FADE_MS, &clean.duration_ms.to_string())
+    }
+
+    pub fn get_track_loudness(&self, track_key: &str) -> Result<Option<TrackLoudnessRecord>, String> {
+        let trimmed = track_key.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT track_key, integrated_lufs, sample_peak, source, updated_at
+                 FROM track_loudness
+                 WHERE track_key = ?1",
+                params![trimmed],
+                |row| {
+                    Ok(TrackLoudnessRecord {
+                        track_key: row.get(0)?,
+                        integrated_lufs: row.get::<_, f64>(1)? as f32,
+                        sample_peak: row.get::<_, f64>(2)? as f32,
+                        source: row.get(3)?,
+                        updated_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+        })
+    }
+
+    pub fn upsert_track_loudness(
+        &self,
+        track_key: &str,
+        integrated_lufs: f32,
+        sample_peak: f32,
+        source: &str,
+    ) -> Result<(), String> {
+        let trimmed = track_key.trim();
+        if trimmed.is_empty() || !integrated_lufs.is_finite() || !sample_peak.is_finite() {
+            return Ok(());
+        }
+        let now = unix_timestamp_secs();
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO track_loudness (track_key, integrated_lufs, sample_peak, source, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(track_key) DO UPDATE SET
+                    integrated_lufs = excluded.integrated_lufs,
+                    sample_peak = excluded.sample_peak,
+                    source = excluded.source,
+                    updated_at = excluded.updated_at",
+                params![
+                    trimmed,
+                    f64::from(integrated_lufs),
+                    f64::from(sample_peak.clamp(0.0, 4.0)),
+                    source,
+                    now
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     /// 持久化单账号登录凭证与用户资料（`id = 1` 唯一约束）
@@ -1133,6 +1284,10 @@ impl StorageDb {
                         size_flac: None,
                         size_320: None,
                         size_128: None,
+                        chorus_start_ms: None,
+                        volume_gain: None,
+                        volume_peak: None,
+                        volume_lra: None,
                     }
                 });
 
@@ -1777,6 +1932,10 @@ fn rebuild_local_track_summary(
         size_flac: None,
         size_320: None,
         size_128: None,
+        chorus_start_ms: None,
+        volume_gain: None,
+        volume_peak: None,
+        volume_lra: None,
     }
 }
 
@@ -1931,6 +2090,10 @@ mod tests {
             size_flac: None,
             size_320: None,
             size_128: None,
+            chorus_start_ms: None,
+            volume_gain: None,
+            volume_peak: None,
+            volume_lra: None,
         };
 
         db.upsert_local_tracks(&[track]).unwrap();
@@ -2001,6 +2164,10 @@ mod tests {
             size_flac: None,
             size_320: None,
             size_128: None,
+            chorus_start_ms: None,
+            volume_gain: None,
+            volume_peak: None,
+            volume_lra: None,
         };
 
         db.upsert_downloaded_track(
@@ -2151,5 +2318,39 @@ mod tests {
         assert!(seen.contains("mid_seen_1"));
         assert!(seen.contains("mid_seen_2"));
         assert_eq!(seen.len(), 2);
+    }
+
+    #[test]
+    fn loudness_config_and_track_loudness_cache_roundtrip() {
+        let db = StorageDb::open_in_memory().unwrap();
+
+        // 默认关闭响度均衡，目标响度 -14.0 LUFS
+        let initial_prefs = db.load_preferences().unwrap();
+        assert!(initial_prefs.loudness_norm.is_none());
+
+        let cfg = LoudnessNormConfig {
+            enabled: true,
+            target_lufs: -16.0,
+        };
+        db.save_loudness_norm_config(cfg).unwrap();
+        let loaded = db
+            .load_preferences()
+            .unwrap()
+            .loudness_norm
+            .expect("loudness config saved");
+        assert!(loaded.enabled);
+        assert!((loaded.target_lufs - (-16.0)).abs() < 0.001);
+
+        // 曲目响度缓存读写与更新
+        assert!(db.get_track_loudness("qq-mid001").unwrap().is_none());
+        db.upsert_track_loudness("qq-mid001", -11.4, 0.96, "cached")
+            .unwrap();
+        let rec = db
+            .get_track_loudness("qq-mid001")
+            .unwrap()
+            .expect("track loudness cached");
+        assert!((rec.integrated_lufs - (-11.4)).abs() < 0.001);
+        assert!((rec.sample_peak - 0.96).abs() < 0.001);
+        assert_eq!(rec.source, "cached");
     }
 }

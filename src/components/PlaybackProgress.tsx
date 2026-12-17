@@ -20,6 +20,12 @@ export function PlaybackProgress({ variant = "default" }: PlaybackProgressProps)
   const positionMs = usePlaybackTickStore((s) => s.positionMs);
   const durationMs = usePlaybackTickStore((s) => s.durationMs);
   const seek = useAppStore((s) => s.seek);
+  const showChorusMarker = useAppStore((s) => s.showChorusMarker);
+  const chorusStartMs = useAppStore((s) => {
+    const idx = s.currentIndex;
+    if (idx === null || idx < 0 || idx >= s.queue.length) return null;
+    return s.queue[idx]?.chorusStartMs ?? null;
+  });
 
   const trackRef = useRef<HTMLDivElement | null>(null);
   const [dragMs, setDragMs] = useState<number | null>(null);
@@ -41,32 +47,52 @@ export function PlaybackProgress({ variant = "default" }: PlaybackProgressProps)
   useEffect(() => {
     if (!isDragging) return;
 
-    const handleMove = (event: MouseEvent) => {
+    // 拖拽过程中（pointermove）仅更新组件本地预览时间，严禁高频调用 player_seek
+    const handleMove = (event: PointerEvent) => {
       const next = calcPositionFromClientX(event.clientX);
       dragMsRef.current = next;
       setDragMs(next);
     };
 
-    const handleUp = () => {
+    const commitAndRelease = () => {
       const target = dragMsRef.current;
       dragMsRef.current = null;
       if (target !== null) {
-        // 先同步触发 seek（内部立即乐观写入目标 positionMs 并加锁过滤旧 seq），再释放本地拖拽态
+        // 先同步触发一次 player_seek（内部立即乐观写入目标 positionMs 并加锁过滤旧 seq），再释放拖拽态
         void seek(target);
       }
       setDragMs(null);
     };
 
-    window.addEventListener("mousemove", handleMove);
-    window.addEventListener("mouseup", handleUp);
+    const cancelDrag = () => {
+      dragMsRef.current = null;
+      setDragMs(null);
+    };
+
+    window.addEventListener("pointermove", handleMove);
+    window.addEventListener("pointerup", commitAndRelease);
+    window.addEventListener("pointercancel", cancelDrag);
+    window.addEventListener("blur", cancelDrag);
     return () => {
-      window.removeEventListener("mousemove", handleMove);
-      window.removeEventListener("mouseup", handleUp);
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", commitAndRelease);
+      window.removeEventListener("pointercancel", cancelDrag);
+      window.removeEventListener("blur", cancelDrag);
     };
   }, [isDragging, calcPositionFromClientX, seek]);
 
   const effectiveMs = dragMs ?? positionMs;
   const percent = durationMs > 0 ? Math.min(100, Math.max(0, (effectiveMs / durationMs) * 100)) : 0;
+  const hasValidChorus =
+    showChorusMarker &&
+    typeof chorusStartMs === "number" &&
+    chorusStartMs > 0 &&
+    durationMs > 0 &&
+    chorusStartMs < durationMs;
+  const chorusPercent = hasValidChorus
+    ? Math.min(99, Math.max(1, (chorusStartMs / durationMs) * 100))
+    : 0;
+  const chorusLabel = hasValidChorus ? `高潮 ${formatTime(chorusStartMs)}` : "";
 
   return (
     <div className={`progress-row ${variant === "immersive" ? "immersive" : ""}`}>
@@ -81,8 +107,9 @@ export function PlaybackProgress({ variant = "default" }: PlaybackProgressProps)
         aria-valuemax={durationMs}
         aria-valuenow={effectiveMs}
         tabIndex={0}
-        onMouseDown={(event) => {
+        onPointerDown={(event) => {
           if (event.button !== 0 || durationMs <= 0) return;
+          event.preventDefault();
           const next = calcPositionFromClientX(event.clientX);
           dragMsRef.current = next;
           setDragMs(next);
@@ -100,6 +127,23 @@ export function PlaybackProgress({ variant = "default" }: PlaybackProgressProps)
       >
         <div className="progress-track">
           <div className="progress-fill" style={{ width: `${percent}%` }} />
+          {hasValidChorus && (
+            <button
+              type="button"
+              className="progress-chorus-marker"
+              style={{ left: `${chorusPercent}%` }}
+              data-tooltip={chorusLabel}
+              title={`点击跳转至${chorusLabel}`}
+              aria-label={`跳转至${chorusLabel}`}
+              onPointerDown={(event) => {
+                event.stopPropagation();
+              }}
+              onClick={(event) => {
+                event.stopPropagation();
+                void seek(chorusStartMs);
+              }}
+            />
+          )}
           <div className="progress-thumb" style={{ left: `${percent}%` }} />
         </div>
       </div>

@@ -59,7 +59,7 @@ export function LocalCacheView() {
   const openDownloadFolder = useAppStore((s) => s.openDownloadFolder);
   const playQueue = useAppStore((s) => s.playQueue);
   const playTestTone = useAppStore((s) => s.playTestTone);
-  const setAudioSettingsOpen = useAppStore((s) => s.setAudioSettingsOpen);
+  const setAudioSettingsOpen = useAppStore((s) => s.setSettingsOpen);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [activeTab, setActiveTab] = useState<LocalCacheTab>("downloads");

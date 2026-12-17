@@ -60,9 +60,9 @@ export function useGlobalShortcuts(): void {
           store.setLoginModalOpen(false);
           return;
         }
-        if (store.audioSettingsOpen) {
+        if (store.settingsOpen) {
           event.preventDefault();
-          store.setAudioSettingsOpen(false);
+          store.setSettingsOpen(false);
           return;
         }
         if (store.queueDrawerOpen) {

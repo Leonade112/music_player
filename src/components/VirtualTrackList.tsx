@@ -230,7 +230,9 @@ export function VirtualTrackList({
 
                 <div className="row-song-text">
                   <div className="row-song-title-line">
-                    <span className="row-song-title">{track.title}</span>
+                    <span className="row-song-title" title={track.title}>
+                      {track.title}
+                    </span>
                     <QualityBadge quality={track.actualQuality ?? track.qualityTag} />
                     {track.isCached && !track.isLocal && (
                       <span className="cached-micro-tag" title="已本地缓存，播放零流量">
@@ -238,11 +240,12 @@ export function VirtualTrackList({
                       </span>
                     )}
                   </div>
-                  <div className="row-song-artist">
+                  <div className="row-song-artist" title={track.artist}>
                     {track.singerMid ? (
                       <button
                         type="button"
                         className="inline-meta-link"
+                        title={track.artist}
                         onClick={(e) => {
                           e.stopPropagation();
                           void navigateTo({ kind: "singer", mid: track.singerMid! });
@@ -391,11 +394,12 @@ export function VirtualTrackList({
                 )}
               </div>
 
-              <div className="row-album">
+              <div className="row-album" title={track.album}>
                 {track.albumMid ? (
                   <button
                     type="button"
                     className="inline-meta-link"
+                    title={track.album}
                     onClick={(e) => {
                       e.stopPropagation();
                       void navigateTo({ kind: "album", mid: track.albumMid! });

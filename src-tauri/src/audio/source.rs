@@ -52,8 +52,11 @@ pub struct ProgressiveCacheHandle {
     pub completed: AtomicBool,
     pub failed: AtomicBool,
     pub cancelled: AtomicBool,
-    /// Seek 指令发出时同步置位，毫秒级唤醒阻塞在 `read()` 中的旧读取等待而不销毁当前歌曲下载
-    pub seek_interrupt: AtomicBool,
+    /// 控制面每次 Seek 原子递增的单调代际号（绝不置位 `cancelled`，不杀死后台下载任务）
+    pub seek_generation: AtomicU64,
+    /// 解码线程当前正在处理的 Seek 代际号；当 `seek_generation != active_seek_generation` 时
+    /// 立即以可恢复错误中断旧等待，零布尔竞态
+    pub active_seek_generation: AtomicU64,
     wait_signal: (Mutex<u64>, Condvar),
 }
 
@@ -67,7 +70,8 @@ impl ProgressiveCacheHandle {
             completed: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
-            seek_interrupt: AtomicBool::new(false),
+            seek_generation: AtomicU64::new(0),
+            active_seek_generation: AtomicU64::new(0),
             wait_signal: (Mutex::new(0), Condvar::new()),
         })
     }
@@ -105,13 +109,30 @@ impl ProgressiveCacheHandle {
         self.notify_all();
     }
 
-    pub fn request_seek_interrupt(&self) {
-        self.seek_interrupt.store(true, Ordering::Release);
+    /// 发出新 Seek 时仅递增 `seek_generation` 并唤醒等待，严禁置位 `cancelled` 误杀正在下载的流
+    pub fn bump_seek_generation(&self) -> u64 {
+        let next = self.seek_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.notify_all();
+        next
     }
 
-    pub fn clear_seek_interrupt(&self) {
-        self.seek_interrupt.store(false, Ordering::Release);
+    /// 解码线程开始执行某代际 Seek 时同步 `active_seek_generation`；
+    /// 若期间又有更新 Seek 到达，则 `seek_generation > active_seek_generation`，本次旧 Seek 会毫秒级让路
+    pub fn sync_active_seek_generation(&self, target_gen: u64) {
+        self.active_seek_generation
+            .store(target_gen, Ordering::Release);
+    }
+
+    /// 解码线程重置或完成恢复时将 `active_seek_generation` 对齐到最新 `seek_generation`
+    pub fn sync_active_seek_to_latest(&self) {
+        let latest = self.seek_generation.load(Ordering::Acquire);
+        self.active_seek_generation.store(latest, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn has_newer_seek(&self) -> bool {
+        self.seek_generation.load(Ordering::Acquire)
+            != self.active_seek_generation.load(Ordering::Acquire)
     }
 
     /// 带超时与即时取消保护的等待（每 200ms 轮询检查取消/失败/无进展超时，严禁无超时阻塞）
@@ -119,6 +140,24 @@ impl ProgressiveCacheHandle {
         &self,
         min_bytes: u64,
         stall_timeout: Duration,
+    ) -> WaitOutcome {
+        self.wait_until_available_internal(min_bytes, stall_timeout, true)
+    }
+
+    /// Seek 专用等待：超时仅返回 `WaitOutcome::TimedOut` 而不毒化 `failed = true`，确保后台下载继续健康运行
+    pub fn wait_until_available_for_seek(
+        &self,
+        min_bytes: u64,
+        stall_timeout: Duration,
+    ) -> WaitOutcome {
+        self.wait_until_available_internal(min_bytes, stall_timeout, false)
+    }
+
+    fn wait_until_available_internal(
+        &self,
+        min_bytes: u64,
+        stall_timeout: Duration,
+        mark_failed_on_timeout: bool,
     ) -> WaitOutcome {
         let (lock, cvar) = &self.wait_signal;
         let Ok(mut guard) = lock.lock() else {
@@ -132,7 +171,7 @@ impl ProgressiveCacheHandle {
             if self.cancelled.load(Ordering::Acquire) {
                 return WaitOutcome::Cancelled;
             }
-            if self.seek_interrupt.load(Ordering::Acquire) {
+            if self.has_newer_seek() {
                 return WaitOutcome::SeekInterrupted;
             }
             let downloaded = self.downloaded_bytes.load(Ordering::Acquire);
@@ -152,10 +191,12 @@ impl ProgressiveCacheHandle {
             } else if last_progress_at.elapsed() >= stall_timeout {
                 drop(guard);
                 eprintln!(
-                    "[audio/source] progressive wait stalled >{}s (need={min_bytes}, got={downloaded})",
+                    "[audio/source] progressive wait stalled >{}s (need={min_bytes}, got={downloaded}, mark_failed={mark_failed_on_timeout})",
                     stall_timeout.as_secs()
                 );
-                self.mark_failed();
+                if mark_failed_on_timeout {
+                    self.mark_failed();
+                }
                 return WaitOutcome::TimedOut;
             }
 
@@ -206,7 +247,7 @@ impl Read for ProgressiveMediaSource {
             if self.handle.cancelled.load(Ordering::Acquire) {
                 return Ok(0);
             }
-            if self.handle.seek_interrupt.load(Ordering::Acquire) {
+            if self.handle.has_newer_seek() {
                 return Err(io::Error::other(SEEK_INTERRUPTED_MARKER));
             }
 
@@ -263,7 +304,7 @@ impl Seek for ProgressiveMediaSource {
         if self.handle.cancelled.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "音源已取消"));
         }
-        if self.handle.seek_interrupt.load(Ordering::Acquire) {
+        if self.handle.has_newer_seek() {
             return Err(io::Error::other(SEEK_INTERRUPTED_MARKER));
         }
 
@@ -280,11 +321,11 @@ impl Seek for ProgressiveMediaSource {
             SeekFrom::Start(offset) => offset as i64,
             SeekFrom::Current(delta) => (self.cursor as i64).saturating_add(delta),
             SeekFrom::End(delta) => {
-                // 若总字节未知，带超时温和等待下载结束获取精确末尾，绝不永久阻塞
+                // 若总字节未知，带超时温和等待下载结束获取精确末尾，绝不毒化下载句柄
                 if self.handle.total_bytes.load(Ordering::Acquire) == 0 {
                     match self
                         .handle
-                        .wait_until_available_with_timeout(u64::MAX, PROGRESSIVE_STALL_TIMEOUT)
+                        .wait_until_available_for_seek(u64::MAX, PROGRESSIVE_STALL_TIMEOUT)
                     {
                         WaitOutcome::Ready => {}
                         WaitOutcome::Cancelled => {
@@ -319,11 +360,11 @@ impl Seek for ProgressiveMediaSource {
         }
 
         let target_u64 = target as u64;
-        // 若目标超出已下载位置，带超时温和等待缓冲到达该位置（或下载完成/取消）
+        // 若目标超出已下载位置，带超时温和等待缓冲到达该位置（绝不因 Seek 超时毒化下载流）
         if target_u64 > self.handle.downloaded_bytes.load(Ordering::Acquire)
             && !self.handle.completed.load(Ordering::Acquire)
         {
-            match self.handle.wait_until_available_with_timeout(
+            match self.handle.wait_until_available_for_seek(
                 target_u64.saturating_add(4096),
                 PROGRESSIVE_STALL_TIMEOUT,
             ) {
@@ -451,5 +492,27 @@ mod tests {
             handle_timeout.wait_until_available_with_timeout(512, Duration::from_millis(80));
         assert_eq!(res_timeout, WaitOutcome::TimedOut);
         assert!(handle_timeout.failed.load(Ordering::Acquire));
+
+        // 3. Seek 代际递增仅以 SeekInterrupted 中断旧等待，绝不置位 cancelled/failed 误杀后台下载流
+        let handle_seek =
+            ProgressiveCacheHandle::new(PathBuf::from("dummy3.flac"), "flac".into(), 1024);
+        let h_bump = handle_seek.clone();
+        let t2 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            h_bump.bump_seek_generation();
+        });
+        let res_seek =
+            handle_seek.wait_until_available_for_seek(512, Duration::from_secs(5));
+        let _ = t2.join();
+        assert_eq!(res_seek, WaitOutcome::SeekInterrupted);
+        assert!(!handle_seek.cancelled.load(Ordering::Acquire));
+        assert!(!handle_seek.failed.load(Ordering::Acquire));
+
+        // 4. Seek 等待超时也不会毒化 failed 标志
+        handle_seek.sync_active_seek_to_latest();
+        let res_seek_to =
+            handle_seek.wait_until_available_for_seek(512, Duration::from_millis(40));
+        assert_eq!(res_seek_to, WaitOutcome::TimedOut);
+        assert!(!handle_seek.failed.load(Ordering::Acquire));
     }
 }

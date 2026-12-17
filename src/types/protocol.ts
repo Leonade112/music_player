@@ -215,6 +215,10 @@ export interface TrackSummary {
   sizeFlac?: number | null;
   size320?: number | null;
   size128?: number | null;
+  chorusStartMs?: number | null;
+  volumeGain?: number | null;
+  volumePeak?: number | null;
+  volumeLra?: number | null;
 }
 
 export interface PlaylistSummary {
@@ -241,6 +245,18 @@ export interface AudioOutputConfig {
   exclusiveMode: boolean;
 }
 
+export interface LoudnessNormConfig {
+  enabled: boolean;
+  targetLufs: number;
+}
+
+export interface TrackFadeConfig {
+  enabled: boolean;
+  durationMs: number;
+}
+
+export type LoudnessNormSource = "off" | "official" | "cached" | "tag" | "live";
+
 export interface AudioPipelineInfo {
   requestedDevice: string | null;
   activeDevice: string;
@@ -254,6 +270,10 @@ export interface AudioPipelineInfo {
   resampled: boolean;
   fallbackReason: string | null;
   lastError: string | null;
+  loudnessNormEnabled: boolean;
+  loudnessTargetLufs: number;
+  normGainDb: number | null;
+  normSource: LoudnessNormSource;
 }
 
 export interface LocalImportResult {
@@ -429,6 +449,9 @@ export interface AppSnapshot {
   showLyricTrans: boolean;
   showLyricRoma: boolean;
   networkProxy: NetworkProxyConfig;
+  loudnessNorm: LoudnessNormConfig;
+  trackFade: TrackFadeConfig;
+  showChorusMarker: boolean;
   globalHotkeys: GlobalHotkeysState;
   activeRadio: ActiveRadioSession | null;
   roamDiscoveryMode: RoamDiscoveryMode;

@@ -35,6 +35,26 @@ interface PlaybackTickState {
   ) => void;
 }
 
+const SEEK_LOCK_HARD_TIMEOUT_MS = 1_500;
+let seekLockTimeoutHandle: number | null = null;
+
+function clearSeekLockTimeout() {
+  if (seekLockTimeoutHandle !== null && typeof window !== "undefined") {
+    window.clearTimeout(seekLockTimeoutHandle);
+    seekLockTimeoutHandle = null;
+  }
+}
+
+function armSeekLockTimeout(forceUnlock: () => void) {
+  clearSeekLockTimeout();
+  if (typeof window !== "undefined") {
+    seekLockTimeoutHandle = window.setTimeout(() => {
+      seekLockTimeoutHandle = null;
+      forceUnlock();
+    }, SEEK_LOCK_HARD_TIMEOUT_MS);
+  }
+}
+
 export const usePlaybackTickStore = create<PlaybackTickState>((set) => ({
   trackId: null,
   positionMs: 0,
@@ -45,7 +65,17 @@ export const usePlaybackTickStore = create<PlaybackTickState>((set) => ({
   seekingLockCount: 0,
   tickTimestamp: typeof performance !== "undefined" ? performance.now() : 0,
 
-  beginOptimisticSeek: (targetMs) =>
+  beginOptimisticSeek: (targetMs) => {
+    armSeekLockTimeout(() => {
+      set((prev) =>
+        prev.seekingLockCount > 0
+          ? {
+              seekingLockCount: 0,
+              tickTimestamp: performance.now(),
+            }
+          : prev,
+      );
+    });
     set((prev) => {
       const clamped =
         prev.durationMs > 0
@@ -56,11 +86,15 @@ export const usePlaybackTickStore = create<PlaybackTickState>((set) => ({
         seekingLockCount: prev.seekingLockCount + 1,
         tickTimestamp: performance.now(),
       };
-    }),
+    });
+  },
 
   commitSeekSeq: (returnedSeq, authoritativeMs) =>
     set((prev) => {
       const nextLock = Math.max(0, prev.seekingLockCount - 1);
+      if (nextLock === 0) {
+        clearSeekLockTimeout();
+      }
       const nextMinSeq = Math.max(prev.minAcceptedSeq, returnedSeq);
       const nextLastSeq = Math.max(prev.lastSeq, returnedSeq);
       return {
@@ -74,10 +108,16 @@ export const usePlaybackTickStore = create<PlaybackTickState>((set) => ({
     }),
 
   abortOptimisticSeek: () =>
-    set((prev) => ({
-      seekingLockCount: Math.max(0, prev.seekingLockCount - 1),
-      tickTimestamp: performance.now(),
-    })),
+    set((prev) => {
+      const nextLock = Math.max(0, prev.seekingLockCount - 1);
+      if (nextLock === 0) {
+        clearSeekLockTimeout();
+      }
+      return {
+        seekingLockCount: nextLock,
+        tickTimestamp: performance.now(),
+      };
+    }),
 
   updateTick: (payload) =>
     set((prev) => {

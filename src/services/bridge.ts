@@ -24,6 +24,7 @@ import {
   type HomeRecommendData,
   type LocalImportResult,
   type LoginType,
+  type LoudnessNormConfig,
   type LyricDocument,
   type NetworkProxyConfig,
   type PlaybackTickPayload,
@@ -42,6 +43,7 @@ import {
   type SpectrumFramePayload,
   type ThemeMode,
   type ToastPayload,
+  type TrackFadeConfig,
   type TrackSummary,
   type UiRoute,
 } from "../types/protocol";
@@ -86,6 +88,12 @@ export const backendBridge = {
   audioGetPipelineInfo: () => invoke<AudioPipelineInfo>("audio_get_pipeline_info"),
   audioSetOutputConfig: (config: AudioOutputConfig) =>
     invoke<AppSnapshot>("audio_set_output_config", { config }),
+  audioSetLoudnessConfig: (config: LoudnessNormConfig) =>
+    invoke<AppSnapshot>("audio_set_loudness_config", { config }),
+  audioSetTrackFadeConfig: (config: TrackFadeConfig) =>
+    invoke<AppSnapshot>("audio_set_track_fade_config", { config }),
+  appSetShowChorusMarker: (enabled: boolean) =>
+    invoke<AppSnapshot>("app_set_show_chorus_marker", { enabled }),
   audioPlayTestTone: () => invoke<AppSnapshot>("audio_play_test_tone"),
   audioResetEngine: () => invoke<AppSnapshot>("audio_reset_engine"),
 

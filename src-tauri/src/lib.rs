@@ -83,6 +83,8 @@ pub fn run() {
                 .map_err(|e| std::io::Error::other(format!("init device identity failed: {e}")))?;
             let prefs = storage.load_preferences().unwrap_or_default();
             let saved_audio_output = prefs.audio_output.clone();
+            let saved_loudness_norm = prefs.loudness_norm;
+            let saved_track_fade = prefs.track_fade;
             let saved_network_proxy = prefs.network_proxy.clone().unwrap_or_default();
             let saved_global_hotkeys_enabled = prefs.global_hotkeys_enabled.unwrap_or(true);
             let mut saved_global_hotkeys_bindings =
@@ -104,6 +106,12 @@ pub fn run() {
             let engine = AudioEngineHandle::start(app.handle().clone(), state.initial_volume());
             if let Some(audio_cfg) = saved_audio_output {
                 engine.set_output_config(audio_cfg);
+            }
+            if let Some(loudness_cfg) = saved_loudness_norm {
+                engine.set_loudness_config(loudness_cfg);
+            }
+            if let Some(fade_cfg) = saved_track_fade {
+                engine.set_track_fade_config(fade_cfg);
             }
             state.attach_engine(engine);
 
@@ -173,6 +181,9 @@ pub fn run() {
             commands::audio_list_devices,
             commands::audio_get_pipeline_info,
             commands::audio_set_output_config,
+            commands::audio_set_loudness_config,
+            commands::audio_set_track_fade_config,
+            commands::app_set_show_chorus_marker,
             commands::audio_play_test_tone,
             commands::audio_reset_engine,
             commands::local_get_tracks,

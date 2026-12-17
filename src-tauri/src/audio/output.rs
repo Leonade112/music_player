@@ -16,6 +16,8 @@ use ringbuf::traits::{Consumer, Observer, Producer};
 use ringbuf::{HeapCons, HeapProd};
 use serde::{Deserialize, Serialize};
 
+use crate::audio::loudness::soft_limit_sample;
+
 const STEREO_CHANNELS: usize = 2;
 
 /// 播放/恢复平滑余弦渐强时长（毫秒）
@@ -24,8 +26,69 @@ pub const FADE_IN_PLAY_MS: u32 = 250;
 pub const FADE_OUT_PAUSE_MS: u32 = 280;
 /// Seek 跳转后短促柔滑渐强时长（毫秒）
 pub const FADE_IN_SEEK_MS: u32 = 50;
+/// 切歌新曲启动前的静音预热前导帧时长（毫秒），避免声卡/DAC/蓝牙耳机吞掉第一个鼓点或首字
+pub const TRACK_LEAD_IN_SILENCE_MS: u32 = 120;
+/// 曲目环形缓冲播空后预留的硬件/WASAPI 缓冲排空及曲间呼吸时长（毫秒），彻底根治吞结尾
+pub const EOF_HARDWARE_DRAIN_MS: u32 = 200;
+/// 默认曲间渐进渐出时长（毫秒）
+pub const DEFAULT_TRACK_FADE_MS: u32 = 1_000;
 /// 音量滑块无拉链噪声平滑过渡时长（秒）
 const VOLUME_SMOOTH_SECS: f32 = 0.025;
+/// 响度均衡增益无抽吸平滑斜坡时长（秒）
+const NORM_GAIN_SMOOTH_SECS: f32 = 0.150;
+
+/// 曲间渐进渐出配置（持久化至 SQLite `app_settings`）
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackFadeConfig {
+    pub enabled: bool,
+    pub duration_ms: u32,
+}
+
+impl Default for TrackFadeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            duration_ms: DEFAULT_TRACK_FADE_MS,
+        }
+    }
+}
+
+impl TrackFadeConfig {
+    pub fn sanitized(self) -> Self {
+        Self {
+            enabled: self.enabled,
+            duration_ms: self.duration_ms.clamp(100, 3_000),
+        }
+    }
+
+    /// 曲首渐入时长（上限严格控制在 <= 550ms，避免吃掉有节奏感的开头）
+    pub fn intro_fade_ms(self) -> u32 {
+        if !self.enabled {
+            0
+        } else {
+            (self.duration_ms / 3).clamp(120, 550)
+        }
+    }
+
+    /// 手动切歌时的短促余弦渐弱时长（180~240ms，流畅收尾且绝不拖沓）
+    pub fn switch_fade_out_ms(self) -> u32 {
+        if !self.enabled {
+            0
+        } else {
+            self.duration_ms.clamp(180, 240)
+        }
+    }
+
+    /// 自然曲尾渐弱时长（柔和 300ms / 经典 1000ms / 舒缓 2000ms）
+    pub fn outro_fade_ms(self) -> u32 {
+        if !self.enabled {
+            0
+        } else {
+            self.sanitized().duration_ms
+        }
+    }
+}
 
 pub const GATE_PAUSED: u8 = 0;
 pub const GATE_PLAYING: u8 = 1;
@@ -56,6 +119,17 @@ pub struct AudioRtShared {
     pub gate_seq: AtomicU64,
     pub is_fading_out: AtomicBool,
     pub target_volume_bits: AtomicU32,
+    /// 响度均衡实时开关：为 `false` 时回调完全旁路（增益恒为 1.0 且不经限幅器，保持独占 Bit-Perfect 直通）
+    pub loudness_norm_enabled: AtomicBool,
+    /// 响度均衡目标线性增益（IEEE 754 `f32::to_bits`，零锁原子更新）
+    pub target_norm_gain_bits: AtomicU32,
+    /// 新曲起播时待消费的静音预热前导时长（毫秒），由回调在 `generation` 切换时原子取走
+    pub pending_lead_in_ms: AtomicU32,
+    /// 当前播放段的起始偏移（毫秒，供回调无锁精确推算自然曲尾渐弱区间）
+    pub seek_offset_ms_rt: AtomicU64,
+    /// 自然曲尾渐弱起始/结束毫秒（均为 0 或 `end <= start` 时禁用曲尾渐弱）
+    pub outro_fade_start_ms: AtomicU64,
+    pub outro_fade_end_ms: AtomicU64,
     pub generation: AtomicU64,
     pub played_frames: AtomicU64,
     /// 当前曲目真实累计播放帧数（暂停不计入，Seek 拖动不重置/不虚增，仅在切歌或停止时清零）
@@ -79,6 +153,12 @@ impl AudioRtShared {
             gate_seq: AtomicU64::new(1),
             is_fading_out: AtomicBool::new(false),
             target_volume_bits: AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits()),
+            loudness_norm_enabled: AtomicBool::new(false),
+            target_norm_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
+            pending_lead_in_ms: AtomicU32::new(0),
+            seek_offset_ms_rt: AtomicU64::new(0),
+            outro_fade_start_ms: AtomicU64::new(0),
+            outro_fade_end_ms: AtomicU64::new(0),
             generation: AtomicU64::new(1),
             played_frames: AtomicU64::new(0),
             cumulative_listened_frames: AtomicU64::new(0),
@@ -97,6 +177,45 @@ impl AudioRtShared {
 
     pub fn volume(&self) -> f32 {
         f32::from_bits(self.target_volume_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn set_loudness_norm(&self, enabled: bool, linear_gain: f32) {
+        let safe_gain = if enabled && linear_gain.is_finite() {
+            linear_gain.clamp(0.1, 4.0)
+        } else {
+            1.0
+        };
+        self.target_norm_gain_bits
+            .store(safe_gain.to_bits(), Ordering::Release);
+        self.loudness_norm_enabled.store(enabled, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_loudness_norm_enabled(&self) -> bool {
+        self.loudness_norm_enabled.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn target_norm_gain(&self) -> f32 {
+        f32::from_bits(self.target_norm_gain_bits.load(Ordering::Acquire))
+    }
+
+    pub fn set_lead_in_ms(&self, ms: u32) {
+        self.pending_lead_in_ms.store(ms, Ordering::Release);
+    }
+
+    pub fn set_seek_offset_ms(&self, offset_ms: u64) {
+        self.seek_offset_ms_rt.store(offset_ms, Ordering::Release);
+    }
+
+    pub fn set_outro_fade_window(&self, start_ms: u64, end_ms: u64) {
+        if end_ms > start_ms {
+            self.outro_fade_start_ms.store(start_ms, Ordering::Release);
+            self.outro_fade_end_ms.store(end_ms, Ordering::Release);
+        } else {
+            self.outro_fade_start_ms.store(0, Ordering::Release);
+            self.outro_fade_end_ms.store(0, Ordering::Release);
+        }
     }
 
     pub fn request_play(&self, fade_ms: u32) {
@@ -163,7 +282,7 @@ enum EnvelopePhase {
 }
 
 /// 实时音频回调专属无锁 DSP 状态（仅在实时音频线程内部持有与修改）
-struct RtRenderKernel {
+pub(crate) struct RtRenderKernel {
     shared: Arc<AudioRtShared>,
     pcm_cons: HeapCons<f32>,
     spec_prod: HeapProd<f32>,
@@ -178,23 +297,36 @@ struct RtRenderKernel {
     fade_total_frames: u32,
     smoothed_volume: f32,
     volume_step_per_frame: f32,
+    smoothed_norm_gain: f32,
+    norm_step_per_frame: f32,
+    lead_in_remaining_frames: u32,
+    eof_drain_frames: u32,
+    eof_drain_target_frames: u32,
 }
 
 impl RtRenderKernel {
-    fn new(
+    pub(crate) fn new(
         shared: Arc<AudioRtShared>,
         pcm_cons: HeapCons<f32>,
         spec_prod: HeapProd<f32>,
         sample_rate: u32,
     ) -> Self {
+        let sr = sample_rate.max(8_000);
         let initial_gen = shared.generation.load(Ordering::Acquire);
         let initial_vol = shared.volume();
-        let vol_frames = ((sample_rate as f32) * VOLUME_SMOOTH_SECS).max(64.0);
+        let initial_norm = if shared.is_loudness_norm_enabled() {
+            shared.target_norm_gain()
+        } else {
+            1.0
+        };
+        let vol_frames = ((sr as f32) * VOLUME_SMOOTH_SECS).max(64.0);
+        let norm_frames = ((sr as f32) * NORM_GAIN_SMOOTH_SECS).max(64.0);
+        let eof_drain_target_frames = (sr.saturating_mul(EOF_HARDWARE_DRAIN_MS)) / 1_000;
         let mut kernel = Self {
             shared,
             pcm_cons,
             spec_prod,
-            sample_rate: sample_rate.max(8_000),
+            sample_rate: sr,
             observed_generation: initial_gen,
             observed_gate_seq: 0,
             phase: EnvelopePhase::Paused,
@@ -205,6 +337,11 @@ impl RtRenderKernel {
             fade_total_frames: 1,
             smoothed_volume: initial_vol,
             volume_step_per_frame: 1.0 / vol_frames,
+            smoothed_norm_gain: initial_norm,
+            norm_step_per_frame: 1.0 / norm_frames,
+            lead_in_remaining_frames: 0,
+            eof_drain_frames: 0,
+            eof_drain_target_frames,
         };
         kernel.sync_gate_transition();
         kernel
@@ -257,8 +394,16 @@ impl RtRenderKernel {
 
         match target {
             GATE_PLAYING => {
-                if self.envelope_gain < 0.9999 {
-                    self.start_cosine_fade(1.0, fade_ms.max(1), EnvelopePhase::FadingIn);
+                if fade_ms == 0 {
+                    self.envelope_gain = 1.0;
+                    self.fade_start_gain = 1.0;
+                    self.fade_target_gain = 1.0;
+                    self.fade_elapsed_frames = 0;
+                    self.fade_total_frames = 1;
+                    self.phase = EnvelopePhase::Playing;
+                    self.shared.is_fading_out.store(false, Ordering::Release);
+                } else if self.envelope_gain < 0.9999 {
+                    self.start_cosine_fade(1.0, fade_ms, EnvelopePhase::FadingIn);
                 } else {
                     self.phase = EnvelopePhase::Playing;
                     self.shared.is_fading_out.store(false, Ordering::Release);
@@ -318,7 +463,7 @@ impl RtRenderKernel {
     /// 渲染 `frames` 帧立体声交错 f32 样本到 `out`（`out.len() == frames * 2`）。
     /// 保证：零 Mutex、零堆分配、零阻塞、零日志。
     #[inline]
-    fn render_stereo_f32(&mut self, out: &mut [f32]) {
+    pub(crate) fn render_stereo_f32(&mut self, out: &mut [f32]) {
         // 单条原子 Store 上报实时渲染回调心跳，供看门狗 1500ms 卡死检测
         self.shared
             .last_callback_heartbeat_ms
@@ -331,7 +476,18 @@ impl RtRenderKernel {
             self.pcm_cons.clear();
             self.envelope_gain = 0.0;
             self.phase = EnvelopePhase::Paused;
+            self.eof_drain_frames = 0;
             self.shared.is_fading_out.store(false, Ordering::Release);
+            // 切歌瞬间在包络为 0 时直接对齐新曲目的初始静态响度增益（00:00 无抽吸）
+            self.smoothed_norm_gain = if self.shared.is_loudness_norm_enabled() {
+                self.shared.target_norm_gain()
+            } else {
+                1.0
+            };
+            // 消费新曲起播前导静音预热时长（如 ~120ms），避免声卡/蓝牙吞掉第一个鼓点或首字
+            let lead_in_ms = self.shared.pending_lead_in_ms.swap(0, Ordering::AcqRel);
+            self.lead_in_remaining_frames =
+                (self.sample_rate.saturating_mul(lead_in_ms)) / 1_000;
             // 强制重新同步 gate（如正在播放时 Seek，自动以短促 50ms 淡入）
             self.observed_gate_seq = 0;
         }
@@ -340,6 +496,19 @@ impl RtRenderKernel {
 
         let target_vol = self.shared.volume();
         let vol_step = self.volume_step_per_frame;
+        let norm_enabled = self.shared.is_loudness_norm_enabled();
+        let target_norm = if norm_enabled {
+            self.shared.target_norm_gain()
+        } else {
+            1.0
+        };
+        let norm_step = self.norm_step_per_frame;
+        let base_played_frames = self.shared.played_frames.load(Ordering::Relaxed);
+        let seek_offset_ms = self.shared.seek_offset_ms_rt.load(Ordering::Acquire);
+        let outro_start_ms = self.shared.outro_fade_start_ms.load(Ordering::Acquire);
+        let outro_end_ms = self.shared.outro_fade_end_ms.load(Ordering::Acquire);
+        let outro_active = outro_end_ms > outro_start_ms;
+        let sr_u64 = u64::from(self.sample_rate.max(1));
         let mut played_now: u64 = 0;
 
         for frame in out.as_chunks_mut::<STEREO_CHANNELS>().0 {
@@ -353,21 +522,73 @@ impl RtRenderKernel {
                 self.smoothed_volume -= vol_step;
             }
 
+            // 独立 ~150ms 响度均衡增益平滑斜坡（关闭时平稳回落至恒定 1.0）
+            let norm_diff = target_norm - self.smoothed_norm_gain;
+            if norm_diff.abs() <= norm_step {
+                self.smoothed_norm_gain = target_norm;
+            } else if norm_diff > 0.0 {
+                self.smoothed_norm_gain += norm_step;
+            } else {
+                self.smoothed_norm_gain -= norm_step;
+            }
+
             if self.phase == EnvelopePhase::Paused {
                 frame[0] = 0.0;
                 frame[1] = 0.0;
+                self.eof_drain_frames = 0;
+                continue;
+            }
+
+            // 起播静音预热前导帧：不消耗 PCM、不推进进度与渐强包络，让硬件/蓝牙稳定就绪后再出首音
+            if self.lead_in_remaining_frames > 0 {
+                frame[0] = 0.0;
+                frame[1] = 0.0;
+                self.lead_in_remaining_frames -= 1;
                 continue;
             }
 
             let is_fading_out = self.phase == EnvelopePhase::FadingOut;
             self.advance_envelope_frame();
-            let combined_gain = self.envelope_gain * self.smoothed_volume;
 
             if self.pcm_cons.occupied_len() >= STEREO_CHANNELS {
+                self.eof_drain_frames = 0;
+                let outro_gain = if outro_active {
+                    let pos_ms = seek_offset_ms
+                        .saturating_add(base_played_frames.saturating_add(played_now).saturating_mul(1_000) / sr_u64);
+                    if pos_ms >= outro_start_ms {
+                        let span = (outro_end_ms - outro_start_ms) as f32;
+                        let t = ((pos_ms - outro_start_ms) as f32 / span).clamp(0.0, 1.0);
+                        0.5 * (1.0 + (PI * t).cos())
+                    } else {
+                        1.0
+                    }
+                } else {
+                    1.0
+                };
+                let combined_gain = self.envelope_gain * self.smoothed_volume * outro_gain;
+
                 let l = self.pcm_cons.try_pop().unwrap_or(0.0);
                 let r = self.pcm_cons.try_pop().unwrap_or(0.0);
-                let out_l = (l * combined_gain).clamp(-1.0, 1.0);
-                let out_r = (r * combined_gain).clamp(-1.0, 1.0);
+                let (out_l, out_r) = if norm_enabled {
+                    let total_gain = combined_gain * self.smoothed_norm_gain;
+                    (
+                        soft_limit_sample(l * total_gain),
+                        soft_limit_sample(r * total_gain),
+                    )
+                } else if (self.smoothed_norm_gain - 1.0).abs() > f32::EPSILON {
+                    // 关闭瞬间 ~150ms 平滑回落至 1.0，不经限幅器
+                    let total_gain = combined_gain * self.smoothed_norm_gain;
+                    (
+                        (l * total_gain).clamp(-1.0, 1.0),
+                        (r * total_gain).clamp(-1.0, 1.0),
+                    )
+                } else {
+                    // 完全旁路：增益恒为 1.0 且不经限幅器，保证 WASAPI 独占 100% Bit-Perfect 直通
+                    (
+                        (l * combined_gain).clamp(-1.0, 1.0),
+                        (r * combined_gain).clamp(-1.0, 1.0),
+                    )
+                };
                 frame[0] = out_l;
                 frame[1] = out_r;
                 played_now += 1;
@@ -376,9 +597,12 @@ impl RtRenderKernel {
             } else {
                 frame[0] = 0.0;
                 frame[1] = 0.0;
-                // 仅在正常播放/渐强阶段触发 EOF；暂停渐弱期间绝不误触发切歌
+                // 仅在正常播放/渐强阶段且 ringbuf 彻底播空后再额外排空 ~200ms 硬件缓冲，绝不吞结尾
                 if !is_fading_out && self.shared.decoder_eof.load(Ordering::Acquire) {
-                    self.shared.playback_finished.store(true, Ordering::Release);
+                    self.eof_drain_frames = self.eof_drain_frames.saturating_add(1);
+                    if self.eof_drain_frames >= self.eof_drain_target_frames {
+                        self.shared.playback_finished.store(true, Ordering::Release);
+                    }
                 }
             }
         }
@@ -1114,5 +1338,147 @@ mod tests {
             frames_after_fade,
             "played_frames must freeze once cosine fade-out completes"
         );
+    }
+
+    #[test]
+    fn generation_flush_drains_ringbuf_even_while_paused_or_fading_out_and_resumes_cleanly() {
+        let sr = 10_000u32;
+        let (shared, mut prod, mut kernel) = make_test_kernel(sr);
+
+        // 1. 暂停状态下推入旧残留样本，递增 generation 后回调开头必须无条件清空 ringbuf
+        let stale = vec![0.25f32; 2000];
+        let _ = prod.push_slice(&stale);
+        assert_eq!(prod.occupied_len(), 2000);
+
+        shared.bump_generation();
+        let mut silence = vec![0.0f32; 256 * 2];
+        kernel.render_stereo_f32(&mut silence);
+        assert_eq!(
+            prod.occupied_len(),
+            0,
+            "ringbuf must be unconditionally flushed on generation bump even while Paused"
+        );
+        assert!(silence.iter().all(|&s| s == 0.0));
+
+        // 2. 渐弱（FadingOut）途中触发 Seek（request_play(FADE_IN_SEEK_MS) + bump_generation）：
+        // 必须立刻清空旧帧、摆脱 FadingOut，并以短促渐强稳定恢复新样本输出
+        let _ = prod.push_slice(&vec![0.5f32; 4000]);
+        shared.request_play(0);
+        let mut play_buf = vec![0.0f32; 128 * 2];
+        kernel.render_stereo_f32(&mut play_buf);
+
+        shared.request_pause(FADE_OUT_PAUSE_MS);
+        let mut fading_buf = vec![0.0f32; 256 * 2];
+        kernel.render_stereo_f32(&mut fading_buf);
+        assert!(shared.is_fading_out.load(Ordering::Acquire));
+
+        // 模拟 Seek：安全顺序 reset_playback_counters -> request_play(FADE_IN_SEEK_MS) -> bump_generation
+        shared.reset_playback_counters();
+        shared.request_play(FADE_IN_SEEK_MS);
+        shared.bump_generation();
+
+        // 第一次回调清空全部旧样本并进入 FadingIn（此时即使 ringbuf 暂空也绝不卡死或误标 EOF）
+        let mut post_flush = vec![0.0f32; 64 * 2];
+        kernel.render_stereo_f32(&mut post_flush);
+        assert_eq!(prod.occupied_len(), 0);
+        assert!(!shared.is_fading_out.load(Ordering::Acquire));
+        assert!(!shared.playback_finished.load(Ordering::Acquire));
+
+        // 推入 Seek 后的新样本（幅值 1.0），确认正常渐强并输出非零新声音
+        let _ = prod.push_slice(&vec![1.0f32; 2000]);
+        let mut resumed = vec![0.0f32; 600 * 2];
+        kernel.render_stereo_f32(&mut resumed);
+        assert!(
+            resumed[599 * 2] > 0.95,
+            "playback must recover to full gain after seek during fade-out, got {}",
+            resumed[599 * 2]
+        );
+    }
+
+    #[test]
+    fn loudness_norm_bypasses_when_disabled_and_smoothly_limits_when_enabled() {
+        let sr = 10_000u32;
+        let (shared, mut prod, mut kernel) = make_test_kernel(sr);
+
+        // 1. 关闭响度均衡时：输入 0.95（高于 0.891 限幅阈值）必须完全直通 0.95，不经过限幅器
+        shared.set_loudness_norm(false, 2.5);
+        shared.request_play(0);
+        let _ = prod.push_slice(&vec![0.95f32; 256 * 2]);
+        let mut bypass_buf = vec![0.0f32; 256 * 2];
+        kernel.render_stereo_f32(&mut bypass_buf);
+        assert!(
+            (bypass_buf[200 * 2] - 0.95).abs() < 1e-6,
+            "disabled loudness norm must bit-perfectly bypass soft limiter, got {}",
+            bypass_buf[200 * 2]
+        );
+
+        // 2. 开启响度均衡并设置高增益（2.0x）：增益平滑爬坡，且任何输出样本严格落在 ±1.0 以内
+        shared.set_loudness_norm(true, 2.0);
+        let _ = prod.push_slice(&vec![0.80f32; 2000 * 2]);
+        let mut active_buf = vec![0.0f32; 2000 * 2];
+        kernel.render_stereo_f32(&mut active_buf);
+        for &s in &active_buf {
+            assert!(
+                s.abs() <= 0.9801 && s.abs() < 1.0,
+                "soft limiter must never clip beyond unity, got {s}"
+            );
+        }
+        // 前段应平稳抬升而非瞬间跳变，尾段经软限幅压在 (0.891, 0.98] 区间
+        assert!(active_buf[0] < 0.85, "gain ramp should start smoothly");
+        assert!(
+            active_buf[1999 * 2] > 0.95 && active_buf[1999 * 2] <= 0.98,
+            "boosted output should be softly limited below 0.98, got {}",
+            active_buf[1999 * 2]
+        );
+    }
+
+    #[test]
+    fn lead_in_silence_preserves_first_sample_and_eof_waits_200ms_hardware_drain() {
+        let sr = 10_000u32;
+        let (shared, mut prod, mut kernel) = make_test_kernel(sr);
+
+        // 1. 预置 120ms 静音前导（1200 帧）并触发切歌 generation
+        shared.set_lead_in_ms(TRACK_LEAD_IN_SILENCE_MS);
+        shared.request_play(0);
+        shared.bump_generation();
+
+        // 先执行一次空回调消耗 generation 切换，再推入 500 帧有效音频（幅值 0.75）
+        let mut init_buf = vec![0.0f32; 100 * 2];
+        kernel.render_stereo_f32(&mut init_buf);
+        assert!(init_buf.iter().all(|&s| s == 0.0));
+        assert_eq!(shared.played_frames.load(Ordering::Relaxed), 0);
+
+        let _ = prod.push_slice(&vec![0.75f32; 500 * 2]);
+        // 再渲染剩余 1100 帧静音前导：PCM 必须一帧都不被消耗
+        let mut lead_buf = vec![0.0f32; 1100 * 2];
+        kernel.render_stereo_f32(&mut lead_buf);
+        assert!(lead_buf.iter().all(|&s| s == 0.0));
+        assert_eq!(
+            prod.occupied_len(),
+            500 * 2,
+            "lead-in silence must not drop or consume any leading PCM frames"
+        );
+
+        // 2. 紧接着渲染 500 帧有效音频 + 标记 decoder_eof：全部 500 帧必须原样完整播完且尚未触发 playback_finished
+        shared.decoder_eof.store(true, Ordering::Release);
+        let mut body_buf = vec![0.0f32; 500 * 2];
+        kernel.render_stereo_f32(&mut body_buf);
+        assert!((body_buf[0] - 0.75).abs() < 1e-5);
+        assert!((body_buf[499 * 2] - 0.75).abs() < 1e-5);
+        assert_eq!(prod.occupied_len(), 0);
+        assert!(
+            !shared.playback_finished.load(Ordering::Acquire),
+            "EOF must not fire immediately upon ringbuf empty before 200ms hardware drain"
+        );
+
+        // 3. 排空 100ms（1000 帧 < 2000 帧目标）仍未提前切歌
+        let mut half_drain = vec![0.0f32; 1000 * 2];
+        kernel.render_stereo_f32(&mut half_drain);
+        assert!(!shared.playback_finished.load(Ordering::Acquire));
+
+        // 4. 补满 200ms 硬件缓冲排空（再渲染 1000 帧）后准确置位 playback_finished
+        let mut full_drain = vec![0.0f32; 1000 * 2];
+        kernel.render_stereo_f32(&mut full_drain);
+        assert!(shared.playback_finished.load(Ordering::Acquire));
     }
 }

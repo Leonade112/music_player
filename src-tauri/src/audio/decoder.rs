@@ -22,7 +22,7 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::{Time, TimeBase};
 
 use crate::audio::source::{
-    open_local_media_source, open_progressive_media_source, AudioSource,
+    open_local_media_source, open_progressive_media_source, AudioSource, SEEK_INTERRUPTED_MARKER,
 };
 
 const RESAMPLER_CHUNK_FRAMES: usize = 1024;
@@ -98,6 +98,13 @@ impl ActiveDecoder {
         match self {
             Self::Symphonia(d) => d.seek(target_ms),
             Self::BuiltInTone(g) => Ok(g.seek(target_ms)),
+        }
+    }
+
+    /// 在 Seek 失败或异常恢复时安全复位解码器内部比特池状态
+    pub fn reset_state(&mut self) {
+        if let Self::Symphonia(d) = self {
+            d.reset_state();
         }
     }
 }
@@ -245,29 +252,65 @@ impl SymphoniaDecoder {
         }
     }
 
+    fn reset_state(&mut self) {
+        self.decoder.reset();
+        self.sample_buf = None;
+    }
+
     fn seek(&mut self, target_ms: u64) -> Result<u64, String> {
-        let clamped_ms = if self.duration_ms > 0 {
+        // 避免拖到 100% 曲尾恰好触发 symphonia OutOfRange / UnexpectedEof
+        let clamped_ms = if self.duration_ms > 500 {
+            target_ms.min(self.duration_ms.saturating_sub(200))
+        } else if self.duration_ms > 0 {
             target_ms.min(self.duration_ms)
         } else {
             target_ms
         };
 
-        let seconds = clamped_ms / 1_000;
-        let frac = (clamped_ms % 1_000) as f64 / 1_000.0;
-        let make_seek_to = || SeekTo::Time {
-            time: Time::new(seconds, frac),
+        let make_seek_to = |ms: u64| SeekTo::Time {
+            time: Time::new(ms / 1_000, (ms % 1_000) as f64 / 1_000.0),
             track_id: Some(self.track_id),
         };
 
-        let seeked = match self.format.seek(SeekMode::Accurate, make_seek_to()) {
+        let seeked = match self.format.seek(SeekMode::Accurate, make_seek_to(clamped_ms)) {
             Ok(s) => s,
-            Err(_) => self
-                .format
-                .seek(SeekMode::Coarse, make_seek_to())
-                .map_err(|err| format!("定位跳转失败: {err}"))?,
+            Err(accurate_err) => {
+                let err_str = accurate_err.to_string();
+                if err_str.contains(SEEK_INTERRUPTED_MARKER) {
+                    self.reset_state();
+                    return Err(format!("定位被更新的 Seek 中断: {err_str}"));
+                }
+                eprintln!(
+                    "[audio/seek] Accurate seek({clamped_ms}ms) failed ({err_str}), falling back to Coarse"
+                );
+                match self.format.seek(SeekMode::Coarse, make_seek_to(clamped_ms)) {
+                    Ok(s) => s,
+                    Err(coarse_err) => {
+                        let coarse_str = coarse_err.to_string();
+                        if coarse_str.contains(SEEK_INTERRUPTED_MARKER) {
+                            self.reset_state();
+                            return Err(format!("定位被更新的 Seek 中断: {coarse_str}"));
+                        }
+                        // 若贴近曲尾导致 Coarse 仍越界，回退一小步再尝试一次安全定位
+                        if clamped_ms > 1_500 {
+                            let safer_ms = clamped_ms.saturating_sub(1_500);
+                            match self.format.seek(SeekMode::Coarse, make_seek_to(safer_ms)) {
+                                Ok(s) => s,
+                                Err(retry_err) => {
+                                    self.reset_state();
+                                    return Err(format!("定位跳转失败: {retry_err}"));
+                                }
+                            }
+                        } else {
+                            self.reset_state();
+                            return Err(format!("定位跳转失败: {coarse_str}"));
+                        }
+                    }
+                }
+            }
         };
 
-        self.decoder.reset();
+        self.reset_state();
 
         if let Some(tb) = self.time_base {
             let actual_time = tb.calc_time(seeked.actual_ts);
@@ -385,6 +428,8 @@ impl AdaptiveResampler {
     pub fn reset(&mut self) {
         self.pending_l.clear();
         self.pending_r.clear();
+        self.in_chunk[0].clear();
+        self.in_chunk[1].clear();
         if let Some(resampler) = &mut self.inner {
             resampler.reset();
         }

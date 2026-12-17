@@ -14,7 +14,6 @@ import {
   RefreshCw,
   Search,
   Settings,
-  SlidersHorizontal,
   Sun,
   UserRound,
 } from "lucide-react";
@@ -39,8 +38,8 @@ export function Sidebar() {
   const syncUserLibrary = useAppStore((s) => s.syncUserLibrary);
   const openCreatePlaylistModal = useAppStore((s) => s.openCreatePlaylistModal);
   const toggleTheme = useAppStore((s) => s.toggleTheme);
-  const toggleAudioSettingsOpen = useAppStore((s) => s.toggleAudioSettingsOpen);
-  const audioSettingsOpen = useAppStore((s) => s.audioSettingsOpen);
+  const toggleSettingsOpen = useAppStore((s) => s.toggleSettingsOpen);
+  const settingsOpen = useAppStore((s) => s.settingsOpen);
   const auth = useAppStore((s) => s.auth);
   const setLoginModalOpen = useAppStore((s) => s.setLoginModalOpen);
   const refreshAuthSession = useAppStore((s) => s.refreshAuthSession);
@@ -373,7 +372,7 @@ export function Sidebar() {
         </nav>
       </div>
 
-      {/* 底部极简线性工具行 */}
+      {/* 底部极简线性工具行（仅保留主题切换与统一设置中心） */}
       <div className="sidebar-tools">
         <button
           type="button"
@@ -391,20 +390,10 @@ export function Sidebar() {
 
         <button
           type="button"
-          className={`icon-btn ${audioSettingsOpen ? "accent-active" : ""}`}
-          title="音频输出与网络代理设置"
-          aria-label="音频输出与网络代理设置"
-          onClick={toggleAudioSettingsOpen}
-        >
-          <SlidersHorizontal size={16} strokeWidth={1.85} />
-        </button>
-
-        <button
-          type="button"
-          className="icon-btn"
-          title="本地与缓存设置"
-          aria-label="本地与缓存设置"
-          onClick={() => void navigateTo({ kind: "localCache" })}
+          className={`icon-btn ${settingsOpen ? "accent-active" : ""}`}
+          title="设置"
+          aria-label="打开设置中心"
+          onClick={toggleSettingsOpen}
         >
           <Settings size={16} strokeWidth={1.85} />
         </button>

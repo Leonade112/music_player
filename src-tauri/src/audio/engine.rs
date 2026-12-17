@@ -21,13 +21,19 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::audio::decoder::{ActiveDecoder, AdaptiveResampler};
+use crate::audio::loudness::{
+    compute_norm_linear_gain, linear_to_db, LoudnessAnalyzer, LoudnessNormConfig,
+    DEFAULT_TARGET_LUFS,
+};
 use crate::audio::output::{
     enumerate_output_devices, open_output_stream, probe_output_target, AudioDeviceInfo,
-    AudioRtShared, OutputStreamHandle, FADE_IN_PLAY_MS, FADE_IN_SEEK_MS, FADE_OUT_PAUSE_MS,
+    AudioRtShared, OutputStreamHandle, TrackFadeConfig, FADE_IN_PLAY_MS, FADE_IN_SEEK_MS,
+    FADE_OUT_PAUSE_MS, TRACK_LEAD_IN_SILENCE_MS,
 };
 use crate::audio::source::{AudioSource, ProgressiveCacheHandle, SEEK_INTERRUPTED_MARKER};
 use crate::audio::spectrum::{SpectrumAnalyzer, SPECTRUM_BANDS};
 use crate::core::state::{AppState, PlaybackTickPayload, SpectrumFramePayload};
+use crate::storage::db::StorageDb;
 
 const SPECTRUM_RB_CAPACITY: usize = 4096;
 const TELEMETRY_INTERVAL_MS: u64 = 30;
@@ -62,6 +68,11 @@ pub struct AudioPipelineInfo {
     pub resampled: bool,
     pub fallback_reason: Option<String>,
     pub last_error: Option<String>,
+    pub loudness_norm_enabled: bool,
+    pub loudness_target_lufs: f32,
+    pub norm_gain_db: Option<f32>,
+    /// `"off"` | `"official"` | `"cached"` | `"tag"` | `"live"`
+    pub norm_source: String,
 }
 
 impl Default for AudioPipelineInfo {
@@ -83,6 +94,10 @@ impl Default for AudioPipelineInfo {
             resampled: false,
             fallback_reason: None,
             last_error: None,
+            loudness_norm_enabled: false,
+            loudness_target_lufs: DEFAULT_TARGET_LUFS,
+            norm_gain_db: None,
+            norm_source: "off".to_string(),
         }
     }
 }
@@ -93,15 +108,25 @@ pub enum EngineCommand {
         track_id: String,
         start_playing: bool,
         seq: u64,
+        official_loudness: Option<(f32, f32)>,
+        fade_out_previous: bool,
     },
     Play,
     Pause,
     Seek {
         position_ms: u64,
         seq: u64,
+        seek_gen: u64,
     },
     SetVolume(f32),
     SetOutputConfig(AudioOutputConfig),
+    SetLoudnessConfig(LoudnessNormConfig),
+    SetTrackFadeConfig(TrackFadeConfig),
+    UpdateTrackOfficialLoudness {
+        track_id: String,
+        integrated_lufs: f32,
+        sample_peak: f32,
+    },
     ResetEngine,
     Stop {
         seq: u64,
@@ -254,12 +279,13 @@ impl AudioEngineHandle {
         }
     }
 
-    fn interrupt_active_progressive_for_seek(&self) {
+    fn bump_active_progressive_seek_gen(&self) -> u64 {
         if let Ok(guard) = self.active_progressive.lock() {
             if let Some(curr) = guard.as_ref() {
-                curr.request_seek_interrupt();
+                return curr.bump_seek_generation();
             }
         }
+        0
     }
 
     pub fn load_and_play(
@@ -267,6 +293,8 @@ impl AudioEngineHandle {
         source: AudioSource,
         track_id: String,
         start_playing: bool,
+        official_loudness: Option<(f32, f32)>,
+        fade_out_previous: bool,
     ) -> u64 {
         // 第一时间同步取消旧的渐进式音频源并唤醒 Condvar，彻底打断可能阻塞在 probe/read 的旧任务
         self.cancel_active_progressive();
@@ -283,6 +311,8 @@ impl AudioEngineHandle {
             track_id,
             start_playing,
             seq,
+            official_loudness,
+            fade_out_previous,
         });
         seq
     }
@@ -296,11 +326,15 @@ impl AudioEngineHandle {
     }
 
     pub fn seek(&self, position_ms: u64) -> u64 {
-        // 若解码线程正阻塞在渐进式流等待中，立即唤醒以便第一时间执行最新 Seek
-        self.interrupt_active_progressive_for_seek();
+        // 严禁在 Seek 时置位 cancelled 误杀下载流：仅递增单调 seek_generation 唤醒旧等待
+        let seek_gen = self.bump_active_progressive_seek_gen();
         // Seek 受理瞬间同步递增 seq 并挂起目标进度，阻断旧帧回推
         let seq = self.timing.begin_pending(position_ms);
-        let _ = self.cmd_tx.send(EngineCommand::Seek { position_ms, seq });
+        let _ = self.cmd_tx.send(EngineCommand::Seek {
+            position_ms,
+            seq,
+            seek_gen,
+        });
         seq
     }
 
@@ -314,15 +348,45 @@ impl AudioEngineHandle {
         let _ = self.cmd_tx.send(EngineCommand::SetOutputConfig(config));
     }
 
+    pub fn set_loudness_config(&self, config: LoudnessNormConfig) {
+        let clean = config.sanitized();
+        if !clean.enabled {
+            // 关闭瞬间立即原子旁路，确保下一回调帧即刻撤除限幅器并回落至 1.0
+            self.rt_shared.set_loudness_norm(false, 1.0);
+        }
+        let _ = self.cmd_tx.send(EngineCommand::SetLoudnessConfig(clean));
+    }
+
+    pub fn set_track_fade_config(&self, config: TrackFadeConfig) {
+        let clean = config.sanitized();
+        if !clean.enabled {
+            self.rt_shared.set_outro_fade_window(0, 0);
+        }
+        let _ = self.cmd_tx.send(EngineCommand::SetTrackFadeConfig(clean));
+    }
+
+    pub fn update_track_official_loudness(
+        &self,
+        track_id: String,
+        integrated_lufs: f32,
+        sample_peak: f32,
+    ) {
+        let _ = self.cmd_tx.send(EngineCommand::UpdateTrackOfficialLoudness {
+            track_id,
+            integrated_lufs,
+            sample_peak,
+        });
+    }
+
     /// 供设置弹窗“重置音频引擎”兜底按钮调用：打断挂起等待并强制销毁重建音频输出流
     pub fn reset_engine(&self) {
-        self.interrupt_active_progressive_for_seek();
+        let _ = self.bump_active_progressive_seek_gen();
         let _ = self.cmd_tx.send(EngineCommand::ResetEngine);
     }
 
-    /// 主动“不喜欢”切歌时触发 180ms 柔滑渐弱，消除直接硬切带来的突兀听感
-    pub fn fade_out_for_switch(&self) {
-        self.rt_shared.request_pause(180);
+    /// 手动切歌/不喜欢时触发短促余弦渐弱，消除直接硬切带来的突兀截断感
+    pub fn fade_out_for_switch(&self, fade_ms: u32) {
+        self.rt_shared.request_pause(fade_ms.clamp(120, 300));
     }
 
     /// 读取当前曲目真实累计收听毫秒数（暂停不累加、Seek 拖动不虚增，适用于后台托盘行为追踪）
@@ -388,12 +452,25 @@ struct EngineContext {
     spec_rx_tx: Sender<HeapCons<f32>>,
 
     output_config: AudioOutputConfig,
+    loudness_config: LoudnessNormConfig,
+    track_fade_config: TrackFadeConfig,
+    loudness_analyzer: Option<LoudnessAnalyzer>,
+    /// 已知精确响度 `(integrated_lufs, sample_peak, source)`（优先级：official > cached > tag）
+    known_loudness: Option<(f32, f32, String)>,
+    live_gain_linear: f32,
+    live_persisted: bool,
+    current_norm_gain_db: Option<f32>,
+    current_norm_source: String,
+    last_norm_ui_refresh: Instant,
+    last_reported_norm_db: Option<f32>,
+
     output: Option<ActiveOutput>,
     decoder: Option<ActiveDecoder>,
     resampler: Option<AdaptiveResampler>,
     current_source: Option<AudioSource>,
     current_track_id: Option<String>,
     active_playing: bool,
+    decoder_exhausted: bool,
     eof_flushed: bool,
 
     decoded_scratch: Vec<f32>,
@@ -529,7 +606,7 @@ impl EngineContext {
 
     fn force_reopen_output(&mut self, clear_seek_interrupt: bool) {
         if clear_seek_interrupt {
-            self.clear_current_progressive_seek_interrupt();
+            self.sync_current_progressive_seek_gen(None);
         }
         let source_rate = self
             .decoder
@@ -577,36 +654,102 @@ impl EngineContext {
             };
             self.pending_push.clear();
             self.pending_offset = 0;
+            self.decoder_exhausted = false;
             self.eof_flushed = false;
             self.rt_shared.reset_playback_counters();
+            self.rt_shared.set_seek_offset_ms(actual_ms);
+            self.rt_shared.set_lead_in_ms(TRACK_LEAD_IN_SILENCE_MS);
+            if was_playing {
+                self.rt_shared.request_play(FADE_IN_SEEK_MS);
+            } else {
+                self.rt_shared.request_hard_stop();
+            }
             self.rt_shared.bump_generation();
             if let Some(seq) = reopen_seq {
                 self.timing.finish_pending(seq, actual_ms);
             }
-            if was_playing {
-                self.rt_shared.request_play(FADE_IN_SEEK_MS);
-            }
         }
 
+        self.update_outro_fade_window();
         self.refresh_pipeline_info(None);
     }
 
-    fn clear_current_progressive_seek_interrupt(&self) {
-        if let Some(AudioSource::ProgressiveCache(ref handle)) = self.current_source {
-            handle.clear_seek_interrupt();
+    fn update_outro_fade_window(&self) {
+        let fade_ms = u64::from(self.track_fade_config.outro_fade_ms());
+        let duration_ms = self.timing.duration_ms.load(Ordering::Acquire);
+        if fade_ms > 0 && duration_ms > fade_ms.saturating_add(3_000) {
+            self.rt_shared
+                .set_outro_fade_window(duration_ms.saturating_sub(fade_ms), duration_ms);
+        } else {
+            self.rt_shared.set_outro_fade_window(0, 0);
         }
     }
 
+    fn sync_current_progressive_seek_gen(&self, seek_gen: Option<u64>) {
+        if let Some(AudioSource::ProgressiveCache(ref handle)) = self.current_source {
+            match seek_gen {
+                Some(g) => handle.sync_active_seek_generation(g),
+                None => handle.sync_active_seek_to_latest(),
+            }
+        }
+    }
+
+    fn emit_immediate_tick(&self, position_ms: u64, seq: u64) {
+        let state = self.app.state::<AppState>();
+        let duration_ms = self.timing.duration_ms.load(Ordering::Acquire);
+        let track_id = self.current_track_id.clone().or_else(|| state.current_track_id());
+        state.sync_live_position(position_ms);
+        state.emit_playback_tick_payload(
+            &self.app,
+            &PlaybackTickPayload {
+                track_id,
+                position_ms,
+                duration_ms,
+                is_playing: self.active_playing,
+                seq,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn handle_load_and_play(
         &mut self,
         source: AudioSource,
         track_id: String,
         start_playing: bool,
         seq: u64,
+        official_loudness: Option<(f32, f32)>,
+        fade_out_previous: bool,
+        cmd_rx: &Receiver<EngineCommand>,
     ) {
+        // 手动切歌时对旧曲执行短促余弦渐弱（180~240ms）；若旧曲已自然播完 EOF 排空则跳过重复等待
+        if fade_out_previous
+            && self.track_fade_config.enabled
+            && self.active_playing
+            && !self.eof_flushed
+            && self.output.is_some()
+        {
+            let fade_ms = self.track_fade_config.switch_fade_out_ms();
+            if fade_ms > 0 {
+                if !self.rt_shared.is_fading_out.load(Ordering::Acquire) {
+                    self.rt_shared.request_pause(fade_ms);
+                }
+                let deadline = Instant::now() + Duration::from_millis(u64::from(fade_ms) + 25);
+                while self.rt_shared.is_fading_out.load(Ordering::Acquire)
+                    && Instant::now() < deadline
+                    && cmd_rx.is_empty()
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+
         self.rt_shared.request_hard_stop();
+        self.rt_shared.set_outro_fade_window(0, 0);
+        self.rt_shared.set_seek_offset_ms(0);
         self.pending_push.clear();
         self.pending_offset = 0;
+        self.decoder_exhausted = false;
         self.eof_flushed = false;
         self.rt_shared.reset_playback_counters();
         self.rt_shared.reset_cumulative_listened();
@@ -624,7 +767,7 @@ impl EngineContext {
                 self.timing.finish_pending(seq, 0);
                 return;
             }
-            h.clear_seek_interrupt();
+            h.sync_active_seek_to_latest();
         }
 
         let (decoder, info) = match ActiveDecoder::open(&source) {
@@ -686,48 +829,233 @@ impl EngineContext {
             state.update_track_duration_if_missing(&track_id, info.duration_ms, &self.app);
         }
 
+        // 响度来源严格优先级：
+        // 1) QQ 音乐官方 `volume.gain/peak`（00:00 即刻精准，同步写入 SQLite 供离线缓存复听复用）
+        // 2) SQLite 已缓存响度（`official` / `cached` / 本地 ReplayGain `tag`）
+        // 3) 首次播放且无元数据的曲目 -> 开启响度均衡时启动实时 EBU R128 K 加权分析器
+        let resolved_known = if let Some((lufs, peak)) = official_loudness {
+            if let Some(db) = self.app.try_state::<StorageDb>() {
+                let _ = db.upsert_track_loudness(&track_id, lufs, peak, "official");
+            }
+            Some((lufs, peak, "official".to_string()))
+        } else {
+            self.app
+                .try_state::<StorageDb>()
+                .and_then(|db| db.get_track_loudness(&track_id).ok().flatten())
+                .map(|rec| (rec.integrated_lufs, rec.sample_peak, rec.source))
+        };
+
+        self.known_loudness = resolved_known;
+        self.live_gain_linear = 1.0;
+        self.live_persisted = self.known_loudness.is_some();
+        self.last_reported_norm_db = None;
+        self.last_norm_ui_refresh = Instant::now();
+        self.loudness_analyzer = if self.known_loudness.is_none() && self.loudness_config.enabled {
+            Some(LoudnessAnalyzer::new(info.source_sample_rate))
+        } else {
+            None
+        };
+
         self.decoder = Some(decoder);
         self.resampler = Some(resampler);
         self.current_source = Some(source);
         self.current_track_id = Some(track_id);
+        self.apply_loudness_for_current_state(false);
+        self.update_outro_fade_window();
+        self.rt_shared.set_seek_offset_ms(0);
+        // 新曲起播前预置 ~120ms 静音前导帧，避免 DAC/蓝牙唤醒吞掉歌曲第一个鼓点或第一个字
+        self.rt_shared.set_lead_in_ms(TRACK_LEAD_IN_SILENCE_MS);
         self.active_playing = start_playing;
         if start_playing {
-            self.rt_shared.request_play(FADE_IN_PLAY_MS);
+            self.rt_shared
+                .request_play(self.track_fade_config.intro_fade_ms());
         } else {
             self.rt_shared.request_hard_stop();
         }
+        // 在应用新曲目响度增益与静音前导后刷新 generation，令实时回调在包络为 0 时直接锁定新曲目初始增益
+        self.rt_shared.bump_generation();
 
         self.refresh_pipeline_info(None);
     }
 
-    fn handle_seek(&mut self, target_ms: u64, seq: u64) {
-        self.clear_current_progressive_seek_interrupt();
+    /// 响度配置实时热切换或切歌时重算并下发原子增益（无需重启当前播放）
+    fn apply_loudness_for_current_state(&mut self, snap_live_gain: bool) {
+        if !self.loudness_config.enabled {
+            self.rt_shared.set_loudness_norm(false, 1.0);
+            self.current_norm_gain_db = None;
+            self.current_norm_source = "off".to_string();
+            self.last_reported_norm_db = None;
+            return;
+        }
+
+        if let Some((lufs, peak, ref src)) = self.known_loudness {
+            let gain =
+                compute_norm_linear_gain(lufs, peak, self.loudness_config.target_lufs, false);
+            let db = linear_to_db(gain);
+            self.rt_shared.set_loudness_norm(true, gain);
+            self.current_norm_gain_db = Some(db);
+            self.current_norm_source = src.clone();
+            self.last_reported_norm_db = Some(db);
+            return;
+        }
+
+        // 若用户在播歌中途才首次开启响度均衡，且当前曲目尚无缓存记录，则即时惰性创建分析器
+        if self.loudness_analyzer.is_none() {
+            if let Some(ref dec) = self.decoder {
+                let sr = dec.stream_info().source_sample_rate;
+                self.loudness_analyzer = Some(LoudnessAnalyzer::new(sr));
+                self.live_gain_linear = 1.0;
+                self.live_persisted = false;
+            }
+        }
+
+        if let Some(ref analyzer) = self.loudness_analyzer {
+            if let Some(live_lufs) = analyzer.live_active_lufs() {
+                let target_gain = compute_norm_linear_gain(
+                    live_lufs,
+                    analyzer.sample_peak(),
+                    self.loudness_config.target_lufs,
+                    true,
+                );
+                if snap_live_gain {
+                    self.live_gain_linear = target_gain;
+                }
+                let db = linear_to_db(self.live_gain_linear);
+                self.rt_shared.set_loudness_norm(true, self.live_gain_linear);
+                self.current_norm_gain_db = Some(db);
+                self.current_norm_source = "live".to_string();
+                self.last_reported_norm_db = Some(db);
+            } else {
+                self.live_gain_linear = 1.0;
+                self.rt_shared.set_loudness_norm(true, 1.0);
+                self.current_norm_gain_db = None;
+                self.current_norm_source = "live".to_string();
+                self.last_reported_norm_db = None;
+            }
+        } else {
+            self.rt_shared.set_loudness_norm(true, 1.0);
+            self.current_norm_gain_db = None;
+            self.current_norm_source = "off".to_string();
+            self.last_reported_norm_db = None;
+        }
+    }
+
+    fn persist_live_loudness_if_ready(&mut self, force_eof: bool) {
+        if self.live_persisted {
+            return;
+        }
+        let Some(ref analyzer) = self.loudness_analyzer else {
+            return;
+        };
+        if !force_eof && analyzer.active_seconds() < 25.0 {
+            return;
+        }
+        let Some(lufs) = analyzer.integrated_lufs() else {
+            return;
+        };
+        let peak = analyzer.sample_peak();
+        let Some(track_id) = self.current_track_id.clone() else {
+            return;
+        };
+        if let Some(db) = self.app.try_state::<StorageDb>() {
+            if let Err(err) = db.upsert_track_loudness(&track_id, lufs, peak, "cached") {
+                eprintln!("[audio/loudness] persist track_loudness failed: {err}");
+            } else {
+                self.live_persisted = true;
+                self.known_loudness = Some((lufs, peak, "cached".to_string()));
+            }
+        }
+    }
+
+    fn handle_seek(&mut self, target_ms: u64, seq: u64, seek_gen: u64) {
+        self.sync_current_progressive_seek_gen(Some(seek_gen));
+
+        if self.decoder.is_none() {
+            self.timing.finish_pending(seq, target_ms);
+            self.emit_immediate_tick(target_ms, seq);
+            return;
+        }
+
+        if self.active_playing {
+            self.ensure_output_healthy("seek", true);
+        }
+
+        let fallback_ms = {
+            let offset = self.timing.seek_offset_ms.load(Ordering::Acquire);
+            let played = self.rt_shared.played_frames.load(Ordering::Relaxed);
+            let sr = u64::from(self.rt_shared.sample_rate.load(Ordering::Acquire).max(1));
+            offset.saturating_add(played.saturating_mul(1_000) / sr)
+        };
 
         let Some(decoder) = &mut self.decoder else {
             self.timing.finish_pending(seq, target_ms);
+            self.emit_immediate_tick(target_ms, seq);
             return;
         };
+
+        // 无论之前是否已经到达 EOF，Seek 都要先清空所有残留解码/重采样暂存
+        self.decoded_scratch.clear();
+        self.resampled_scratch.clear();
+        self.pending_push.clear();
+        self.pending_offset = 0;
+        self.decoder_exhausted = false;
+        self.eof_flushed = false;
 
         match decoder.seek(target_ms) {
             Ok(actual_ms) => {
                 if let Some(resampler) = &mut self.resampler {
                     resampler.reset();
                 }
-                self.pending_push.clear();
-                self.pending_offset = 0;
-                self.eof_flushed = false;
-                // 先递增代际计数让实时回调立刻丢弃旧帧，再重置已播帧计数，Seek 后执行短促 50ms 柔滑渐强
-                self.rt_shared.bump_generation();
+                if let Some(analyzer) = &mut self.loudness_analyzer {
+                    analyzer.reset_transient_state();
+                }
+                // 严格原子顺序：
+                // 1) 先清 decoder_eof / playback_finished / played_frames 并同步新偏移（Seek 无需 120ms 静音预热）；
+                // 2) 再显式设置门控目标（Playing -> 50ms 短促渐强，Paused -> 硬静音，绝不卡在 FadingOut）；
+                // 3) 最后递增 generation，让音频回调无论处于播放/渐弱/暂停态都无条件清空 ringbuf。
                 self.rt_shared.reset_playback_counters();
+                self.rt_shared.set_seek_offset_ms(actual_ms);
+                self.rt_shared.set_lead_in_ms(0);
                 if self.active_playing {
                     self.rt_shared.request_play(FADE_IN_SEEK_MS);
+                } else {
+                    self.rt_shared.request_hard_stop();
                 }
-                // 仅在无更新的 Seek 命令排队时解除挂起态
+                self.rt_shared.bump_generation();
+
                 self.timing.finish_pending(seq, actual_ms);
+                self.emit_immediate_tick(actual_ms, seq);
             }
             Err(err) => {
-                eprintln!("[audio/engine] seek failed: {err}");
-                self.timing.finish_pending(seq, target_ms);
+                let superseded = err.contains(SEEK_INTERRUPTED_MARKER)
+                    || matches!(
+                        &self.current_source,
+                        Some(AudioSource::ProgressiveCache(h)) if h.has_newer_seek()
+                    );
+                if superseded {
+                    // 已有更新的 Seek 在队列等待：不报错、不清除新 Seek 的挂起状态，立即让主循环处理最新目标
+                    self.timing.finish_pending(seq, target_ms);
+                    return;
+                }
+
+                eprintln!("[audio/seek] seek(target={target_ms}ms, seq={seq}) failed: {err}");
+                // 失败安全恢复：复位解码器与重采样器状态，绝不退出线程、绝不让 eof_flushed/FadingOut 卡死
+                decoder.reset_state();
+                if let Some(resampler) = &mut self.resampler {
+                    resampler.reset();
+                }
+                self.eof_flushed = false;
+                self.rt_shared.decoder_eof.store(false, Ordering::Release);
+                self.rt_shared
+                    .playback_finished
+                    .store(false, Ordering::Release);
+                if self.active_playing {
+                    self.rt_shared.request_play(FADE_IN_SEEK_MS);
+                } else {
+                    self.rt_shared.request_hard_stop();
+                }
+                self.timing.finish_pending(seq, fallback_ms);
+                self.emit_immediate_tick(fallback_ms, seq);
             }
         }
     }
@@ -735,16 +1063,29 @@ impl EngineContext {
     fn handle_stop(&mut self, seq: u64) {
         self.active_playing = false;
         self.rt_shared.request_hard_stop();
+        self.rt_shared.set_outro_fade_window(0, 0);
+        self.rt_shared.set_seek_offset_ms(0);
         self.rt_shared.reset_playback_counters();
         self.rt_shared.reset_cumulative_listened();
         self.rt_shared.bump_generation();
         self.timing.finish_pending(seq, 0);
         self.pending_push.clear();
         self.pending_offset = 0;
+        self.decoder_exhausted = false;
         self.eof_flushed = false;
         self.decoder = None;
         self.resampler = None;
         self.current_source = None;
+        self.current_track_id = None;
+        self.loudness_analyzer = None;
+        self.known_loudness = None;
+        self.live_gain_linear = 1.0;
+        self.live_persisted = false;
+        self.current_norm_gain_db = None;
+        self.current_norm_source = "off".to_string();
+        self.last_reported_norm_db = None;
+        self.rt_shared
+            .set_loudness_norm(self.loudness_config.enabled, 1.0);
         self.refresh_pipeline_info(None);
     }
 
@@ -754,7 +1095,7 @@ impl EngineContext {
             return false;
         };
 
-        // 先把上次未完全塞入环形队列的残留样本推完
+        // 先把上次未完全塞入环形队列的残留样本推完（包含重采样 EOF 尾帧）
         if self.pending_offset < self.pending_push.len() {
             let written = output
                 .pcm_prod
@@ -765,9 +1106,15 @@ impl EngineContext {
             }
             self.pending_push.clear();
             self.pending_offset = 0;
+            // 若解码器已到 EOF 且所有重采样尾帧已彻底进入 ringbuf，此刻才通知实时回调准备排空切歌
+            if self.decoder_exhausted && !self.eof_flushed {
+                self.eof_flushed = true;
+                self.rt_shared.decoder_eof.store(true, Ordering::Release);
+                return false;
+            }
         }
 
-        if self.eof_flushed {
+        if self.eof_flushed || self.decoder_exhausted {
             return false;
         }
 
@@ -782,6 +1129,42 @@ impl EngineContext {
 
         match decoder.next_stereo_chunk(&mut self.decoded_scratch) {
             Ok(true) => {
+                let mut live_ui_dirty = false;
+                if self.loudness_config.enabled {
+                    if let Some(analyzer) = &mut self.loudness_analyzer {
+                        let steps = analyzer.push_interleaved(&self.decoded_scratch);
+                        if steps > 0 {
+                            if let Some(live_lufs) = analyzer.live_active_lufs() {
+                                let target_gain = compute_norm_linear_gain(
+                                    live_lufs,
+                                    analyzer.sample_peak(),
+                                    self.loudness_config.target_lufs,
+                                    true,
+                                );
+                                // 极缓平滑收敛（每 100ms 步进 alpha=0.08，~1.2s 时间常数，彻底消除抽吸感）
+                                for _ in 0..steps.min(10) {
+                                    self.live_gain_linear +=
+                                        0.08 * (target_gain - self.live_gain_linear);
+                                }
+                                self.rt_shared
+                                    .set_loudness_norm(true, self.live_gain_linear);
+                                let db = linear_to_db(self.live_gain_linear);
+                                self.current_norm_gain_db = Some(db);
+                                self.current_norm_source = "live".to_string();
+                                if self.last_norm_ui_refresh.elapsed() >= Duration::from_secs(1)
+                                    && self
+                                        .last_reported_norm_db
+                                        .is_none_or(|prev| (prev - db).abs() >= 0.2)
+                                {
+                                    self.last_norm_ui_refresh = Instant::now();
+                                    self.last_reported_norm_db = Some(db);
+                                    live_ui_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if let Err(err) =
                     resampler.process_interleaved(&self.decoded_scratch, &mut self.resampled_scratch)
                 {
@@ -790,16 +1173,25 @@ impl EngineContext {
                     self.rt_shared.request_hard_stop();
                     return false;
                 }
+                let mut pushed_all = true;
                 if !self.resampled_scratch.is_empty() {
                     let written = output.pcm_prod.push_slice(&self.resampled_scratch);
                     if written < self.resampled_scratch.len() {
                         self.pending_push
                             .extend_from_slice(&self.resampled_scratch[written..]);
                         self.pending_offset = 0;
-                        return false;
+                        pushed_all = false;
                     }
                 }
-                true
+                // 在释放 output/decoder/resampler 借用后执行可选持久化与低频 UI 刷新
+                let _ = (decoder, resampler, output);
+                if self.loudness_config.enabled && !self.live_persisted {
+                    self.persist_live_loudness_if_ready(false);
+                }
+                if live_ui_dirty {
+                    self.refresh_pipeline_info(None);
+                }
+                pushed_all
             }
             Ok(false) => {
                 // 若是因为新切歌取消旧渐进式源引起的提早 EOF，绝不误标 playback_finished 导致连跳
@@ -811,7 +1203,8 @@ impl EngineContext {
                 if cancelled {
                     return false;
                 }
-                // 解码 EOF：先冲刷重采样器尾帧，再标记 decoder_eof
+                // 解码 EOF：先冲刷全部重采样器尾帧到 ringbuf / pending_push，
+                // 严禁在 pending_push 还有未入队尾帧时提前置位 decoder_eof
                 if resampler.flush_eof(&mut self.resampled_scratch).is_ok()
                     && !self.resampled_scratch.is_empty()
                 {
@@ -822,15 +1215,21 @@ impl EngineContext {
                         self.pending_offset = 0;
                     }
                 }
-                self.eof_flushed = true;
-                self.rt_shared.decoder_eof.store(true, Ordering::Release);
+                let _ = (decoder, resampler, output);
+                if self.loudness_config.enabled && !self.live_persisted {
+                    self.persist_live_loudness_if_ready(true);
+                }
+                self.decoder_exhausted = true;
+                if self.pending_offset >= self.pending_push.len() {
+                    self.eof_flushed = true;
+                    self.rt_shared.decoder_eof.store(true, Ordering::Release);
+                }
                 false
             }
             Err(err) => {
                 let seek_interrupted = matches!(
                     &self.current_source,
-                    Some(AudioSource::ProgressiveCache(handle))
-                        if handle.seek_interrupt.load(Ordering::Acquire)
+                    Some(AudioSource::ProgressiveCache(handle)) if handle.has_newer_seek()
                 );
                 let cancelled = matches!(
                     &self.current_source,
@@ -844,6 +1243,7 @@ impl EngineContext {
                 if cancelled {
                     return false;
                 }
+                eprintln!("[audio/seek] decode chunk error: {err}");
                 self.record_error(err);
                 self.eof_flushed = true;
                 self.rt_shared.decoder_eof.store(true, Ordering::Release);
@@ -865,6 +1265,10 @@ impl EngineContext {
         guard.exclusive_requested = self.output_config.exclusive_mode;
         guard.resampled = resampled;
         guard.last_error = last_error;
+        guard.loudness_norm_enabled = self.loudness_config.enabled;
+        guard.loudness_target_lufs = self.loudness_config.target_lufs;
+        guard.norm_gain_db = self.current_norm_gain_db;
+        guard.norm_source = self.current_norm_source.clone();
 
         if let Some(out) = &self.output {
             guard.active_device = out.device_name.clone();
@@ -897,6 +1301,35 @@ impl EngineContext {
     }
 }
 
+/// 合并通道中积压的连续 `Seek` 命令：跳过中间过期目标，仅执行最后一个目标位置；
+/// 中间夹杂的 `SetVolume` 直接实时应用，遇到其他控制命令则原样保序返回供下一轮立即执行。
+fn coalesce_queued_seeks(
+    mut position_ms: u64,
+    mut seq: u64,
+    mut seek_gen: u64,
+    cmd_rx: &Receiver<EngineCommand>,
+    rt_shared: &AudioRtShared,
+) -> (u64, u64, u64, Option<EngineCommand>) {
+    loop {
+        match cmd_rx.try_recv() {
+            Ok(EngineCommand::Seek {
+                position_ms: next_pos,
+                seq: next_seq,
+                seek_gen: next_gen,
+            }) => {
+                position_ms = next_pos;
+                seq = next_seq;
+                seek_gen = next_gen;
+            }
+            Ok(EngineCommand::SetVolume(vol)) => {
+                rt_shared.set_volume(vol);
+            }
+            Ok(other) => return (position_ms, seq, seek_gen, Some(other)),
+            Err(_) => return (position_ms, seq, seek_gen, None),
+        }
+    }
+}
+
 fn run_decoder_engine_loop(
     app: AppHandle,
     cmd_rx: Receiver<EngineCommand>,
@@ -912,12 +1345,23 @@ fn run_decoder_engine_loop(
         pipeline_info,
         spec_rx_tx,
         output_config: AudioOutputConfig::default(),
+        loudness_config: LoudnessNormConfig::default(),
+        track_fade_config: TrackFadeConfig::default(),
+        loudness_analyzer: None,
+        known_loudness: None,
+        live_gain_linear: 1.0,
+        live_persisted: false,
+        current_norm_gain_db: None,
+        current_norm_source: "off".to_string(),
+        last_norm_ui_refresh: Instant::now(),
+        last_reported_norm_db: None,
         output: None,
         decoder: None,
         resampler: None,
         current_source: None,
         current_track_id: None,
         active_playing: false,
+        decoder_exhausted: false,
         eof_flushed: false,
         decoded_scratch: Vec::with_capacity(8192),
         resampled_scratch: Vec::with_capacity(8192),
@@ -926,6 +1370,8 @@ fn run_decoder_engine_loop(
         last_watchdog_check: Instant::now(),
         last_watchdog_rebuild: None,
     };
+
+    let mut queued_cmd: Option<EngineCommand> = None;
 
     loop {
         if ctx.active_playing && ctx.last_watchdog_check.elapsed() >= WATCHDOG_CHECK_INTERVAL {
@@ -940,7 +1386,9 @@ fn run_decoder_engine_loop(
             && ctx.decoder.is_some()
             && (!ctx.eof_flushed || ctx.pending_offset < ctx.pending_push.len());
 
-        let cmd = if should_decode {
+        let cmd = if let Some(pending) = queued_cmd.take() {
+            Some(pending)
+        } else if should_decode {
             match cmd_rx.try_recv() {
                 Ok(c) => Some(c),
                 Err(TryRecvError::Empty) => None,
@@ -966,7 +1414,17 @@ fn run_decoder_engine_loop(
                     track_id,
                     start_playing,
                     seq,
-                } => ctx.handle_load_and_play(source, track_id, start_playing, seq),
+                    official_loudness,
+                    fade_out_previous,
+                } => ctx.handle_load_and_play(
+                    source,
+                    track_id,
+                    start_playing,
+                    seq,
+                    official_loudness,
+                    fade_out_previous,
+                    &cmd_rx,
+                ),
                 EngineCommand::Play => {
                     ctx.ensure_output_healthy("play", true);
                     if ctx.decoder.is_some() {
@@ -978,11 +1436,43 @@ fn run_decoder_engine_loop(
                     ctx.active_playing = false;
                     ctx.rt_shared.request_pause(FADE_OUT_PAUSE_MS);
                 }
-                EngineCommand::Seek { position_ms, seq } => ctx.handle_seek(position_ms, seq),
+                EngineCommand::Seek {
+                    position_ms,
+                    seq,
+                    seek_gen,
+                } => {
+                    let (final_pos, final_seq, final_gen, next_cmd) =
+                        coalesce_queued_seeks(position_ms, seq, seek_gen, &cmd_rx, &ctx.rt_shared);
+                    queued_cmd = next_cmd;
+                    ctx.handle_seek(final_pos, final_seq, final_gen);
+                }
                 EngineCommand::SetVolume(vol) => ctx.rt_shared.set_volume(vol),
                 EngineCommand::SetOutputConfig(cfg) => {
                     ctx.output_config = cfg;
                     ctx.force_reopen_output(false);
+                }
+                EngineCommand::SetLoudnessConfig(cfg) => {
+                    ctx.loudness_config = cfg.sanitized();
+                    ctx.apply_loudness_for_current_state(true);
+                    ctx.refresh_pipeline_info(None);
+                }
+                EngineCommand::SetTrackFadeConfig(cfg) => {
+                    ctx.track_fade_config = cfg.sanitized();
+                    ctx.update_outro_fade_window();
+                }
+                EngineCommand::UpdateTrackOfficialLoudness {
+                    track_id,
+                    integrated_lufs,
+                    sample_peak,
+                } => {
+                    if ctx.current_track_id.as_deref() == Some(track_id.as_str()) {
+                        ctx.known_loudness =
+                            Some((integrated_lufs, sample_peak, "official".to_string()));
+                        ctx.loudness_analyzer = None;
+                        ctx.live_persisted = true;
+                        ctx.apply_loudness_for_current_state(true);
+                        ctx.refresh_pipeline_info(None);
+                    }
                 }
                 EngineCommand::ResetEngine => {
                     eprintln!("[audio/watchdog] manual audio engine reset requested -> rebuilt");
@@ -995,9 +1485,14 @@ fn run_decoder_engine_loop(
             continue;
         }
 
-        // 持续解码填充无锁环形队列；若队列已充裕则轻眠 5ms 等待音频回调消费
+        // 持续解码填充无锁环形队列；若缓冲已满则以 5ms 超时等待 cmd_rx，
+        // 只要有新 Seek/Play/Pause/LoadAndPlay 到达立刻微秒级唤醒，绝不阻塞死等
         if !ctx.pump_audio_chunk() {
-            std::thread::sleep(Duration::from_millis(5));
+            match cmd_rx.recv_timeout(Duration::from_millis(5)) {
+                Ok(c) => queued_cmd = Some(c),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
         }
     }
 }
@@ -1122,5 +1617,223 @@ fn run_telemetry_fft_loop(
         }
 
         std::thread::sleep(Duration::from_millis(TELEMETRY_INTERVAL_MS));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::output::RtRenderKernel;
+
+    #[test]
+    fn coalesces_burst_seeks_while_preserving_volume_and_following_command() {
+        let (tx, rx) = crossbeam_channel::unbounded::<EngineCommand>();
+        let rt_shared = AudioRtShared::new(0.5);
+
+        let _ = tx.send(EngineCommand::Seek {
+            position_ms: 10_000,
+            seq: 2,
+            seek_gen: 1,
+        });
+        let _ = tx.send(EngineCommand::SetVolume(0.85));
+        let _ = tx.send(EngineCommand::Seek {
+            position_ms: 25_000,
+            seq: 3,
+            seek_gen: 2,
+        });
+        let _ = tx.send(EngineCommand::Seek {
+            position_ms: 42_000,
+            seq: 4,
+            seek_gen: 3,
+        });
+        let _ = tx.send(EngineCommand::Pause);
+
+        let (pos, seq, gen, next_cmd) = coalesce_queued_seeks(5_000, 1, 0, &rx, &rt_shared);
+        assert_eq!(pos, 42_000);
+        assert_eq!(seq, 4);
+        assert_eq!(gen, 3);
+        assert!((rt_shared.volume() - 0.85).abs() < 0.001);
+        assert!(matches!(next_cmd, Some(EngineCommand::Pause)));
+    }
+
+    #[test]
+    fn high_frequency_seeks_paused_playing_and_near_eof_never_deadlock_and_resume_audio() {
+        let rt_shared = Arc::new(AudioRtShared::new(0.9));
+        let timing = Arc::new(SharedTiming::new());
+        let out_rate = 48_000u32;
+        rt_shared.mark_output_opened(out_rate);
+
+        let (mut pcm_prod, pcm_cons) = HeapRb::<f32>::new(out_rate as usize * 2).split();
+        let (spec_prod, _spec_cons) = HeapRb::<f32>::new(1024).split();
+        let mut kernel = RtRenderKernel::new(rt_shared.clone(), pcm_cons, spec_prod, out_rate);
+
+        let (mut decoder, info) = ActiveDecoder::open(&AudioSource::BuiltInTestTone {
+            duration_secs: 30,
+            sample_rate: 44_100,
+        })
+        .expect("open built-in tone");
+        let mut resampler =
+            AdaptiveResampler::new(info.source_sample_rate, out_rate).expect("resampler");
+        timing.duration_ms.store(info.duration_ms, Ordering::Release);
+
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<EngineCommand>();
+        let stop_render = Arc::new(AtomicBool::new(false));
+        let non_zero_samples = Arc::new(AtomicU64::new(0));
+
+        // 模拟实时音频输出线程持续渲染消费 ringbuf（覆盖 Paused / FadingOut / Playing 全部状态）
+        let stop_render_t = stop_render.clone();
+        let non_zero_t = non_zero_samples.clone();
+        let render_thread = std::thread::spawn(move || {
+            let mut buf = vec![0.0f32; 512 * 2];
+            while !stop_render_t.load(Ordering::Acquire) {
+                kernel.render_stereo_f32(&mut buf);
+                let active_cnt = buf.iter().filter(|&&s| s.abs() > 0.001).count() as u64;
+                if active_cnt > 0 {
+                    non_zero_t.fetch_add(active_cnt, Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        });
+
+        // 模拟无阻塞解码与 Seek 合并主循环线程
+        let rt_dec = rt_shared.clone();
+        let timing_dec = timing.clone();
+        let decoder_thread = std::thread::spawn(move || {
+            let mut active_playing = false;
+            let mut eof_flushed = false;
+            let mut decoded = Vec::with_capacity(4096);
+            let mut resampled = Vec::with_capacity(4096);
+            let mut queued_cmd: Option<EngineCommand> = None;
+
+            loop {
+                let should_decode = active_playing && !eof_flushed;
+                let cmd = if let Some(c) = queued_cmd.take() {
+                    Some(c)
+                } else if should_decode {
+                    cmd_rx.try_recv().ok()
+                } else {
+                    cmd_rx.recv().ok()
+                };
+
+                if let Some(c) = cmd {
+                    match c {
+                        EngineCommand::Play => {
+                            active_playing = true;
+                            rt_dec.request_play(FADE_IN_PLAY_MS);
+                        }
+                        EngineCommand::Pause => {
+                            active_playing = false;
+                            rt_dec.request_pause(FADE_OUT_PAUSE_MS);
+                        }
+                        EngineCommand::Seek {
+                            position_ms,
+                            seq,
+                            seek_gen,
+                        } => {
+                            let (pos, final_seq, _, next) =
+                                coalesce_queued_seeks(position_ms, seq, seek_gen, &cmd_rx, &rt_dec);
+                            queued_cmd = next;
+                            eof_flushed = false;
+                            let actual = decoder.seek(pos).unwrap_or(pos);
+                            resampler.reset();
+                            rt_dec.reset_playback_counters();
+                            if active_playing {
+                                rt_dec.request_play(FADE_IN_SEEK_MS);
+                            } else {
+                                rt_dec.request_hard_stop();
+                            }
+                            rt_dec.bump_generation();
+                            timing_dec.finish_pending(final_seq, actual);
+                        }
+                        EngineCommand::Shutdown => break,
+                        _ => {}
+                    }
+                    continue;
+                }
+
+                if pcm_prod.vacant_len() < 4096 {
+                    if let Ok(c) = cmd_rx.recv_timeout(Duration::from_millis(5)) {
+                        queued_cmd = Some(c);
+                    }
+                    continue;
+                }
+
+                match decoder.next_stereo_chunk(&mut decoded) {
+                    Ok(true) => {
+                        resampler
+                            .process_interleaved(&decoded, &mut resampled)
+                            .expect("resample");
+                        let _ = pcm_prod.push_slice(&resampled);
+                    }
+                    Ok(false) => {
+                        eof_flushed = true;
+                        rt_dec.decoder_eof.store(true, Ordering::Release);
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let send_seek = |ms: u64, gen: u64| {
+            let seq = timing.begin_pending(ms);
+            cmd_tx
+                .send(EngineCommand::Seek {
+                    position_ms: ms,
+                    seq,
+                    seek_gen: gen,
+                })
+                .expect("send seek");
+            seq
+        };
+
+        // 1. 暂停态连续 Seek 5 次 -> 不死锁、最后一次准确落位
+        for i in 1..=5u64 {
+            send_seek(i * 2_000, i);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        let (paused_pos, _) = timing.read_position_with_seq(&rt_shared);
+        assert!(
+            (9_500..=10_500).contains(&paused_pos),
+            "paused seek should settle near 10000ms, got {paused_pos}"
+        );
+
+        // 2. 启动播放后连续高频拖拽/触发 25 次 Seek -> 合并且不卡死
+        cmd_tx.send(EngineCommand::Play).expect("play");
+        std::thread::sleep(Duration::from_millis(30));
+        for i in 0..25u64 {
+            send_seek((i * 1_100) % 28_000, 10 + i);
+        }
+
+        // 3. 紧接着贴近曲尾 Seek（duration_ms & duration_ms - 5ms），再立刻拉回 5_000ms
+        send_seek(info.duration_ms, 50);
+        send_seek(info.duration_ms.saturating_sub(5), 51);
+        let final_seq = send_seek(5_000, 52);
+
+        non_zero_samples.store(0, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(120));
+
+        let (live_pos, live_seq) = timing.read_position_with_seq(&rt_shared);
+        assert_eq!(live_seq, final_seq);
+        assert!(
+            !timing.pending_active.load(Ordering::Acquire),
+            "pending_active must clear after final seek settles"
+        );
+        assert!(
+            (5_000..7_000).contains(&live_pos),
+            "playback should advance smoothly past 5000ms, got {live_pos}"
+        );
+        assert!(
+            non_zero_samples.load(Ordering::Relaxed) > 0,
+            "audio callback must continue outputting non-zero PCM after high-frequency seeks"
+        );
+        assert!(
+            !rt_shared.playback_finished.load(Ordering::Acquire),
+            "seeking back from near EOF must not trigger spurious playback_finished"
+        );
+
+        cmd_tx.send(EngineCommand::Shutdown).expect("shutdown");
+        decoder_thread.join().expect("decoder thread clean exit");
+        stop_render.store(true, Ordering::Release);
+        render_thread.join().expect("render thread clean exit");
     }
 }

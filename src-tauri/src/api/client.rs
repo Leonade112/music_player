@@ -18,6 +18,7 @@ use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::api::ag1::{decode_ag1_response, encode_ag1_request};
 use crate::api::credential::{Credential, LoginType};
 use crate::api::sign::zzc_sign;
 
@@ -26,6 +27,7 @@ pub const DESKTOP_USER_AGENT: &str =
 
 const MUSICU_ENDPOINT: &str = "https://u.y.qq.com/cgi-bin/musicu.fcg";
 const MUSICU_U6_ENDPOINT: &str = "https://u6.y.qq.com/cgi-bin/musicu.fcg";
+const MUSICS_U6_ENDPOINT: &str = "https://u6.y.qq.com/cgi-bin/musics.fcg";
 const WECHAT_APPID: &str = "wx48db31d50e334801";
 const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
 
@@ -497,6 +499,94 @@ impl QqMusicClient {
         })
     }
 
+    /// 专用于 `musics.fcg?sign=...&encoding=ag-1` 加密通道（如 `dirId = 201` 我喜欢红心增删）：
+    /// 1. 基于同一份未加密 JSON 串先计算 `zzc_sign`，再通过 AES-128-GCM `encode_ag1_request` 加密发送；
+    /// 2. 关闭自动重定向（防止重定向丢失或泄漏 Cookie），独立 10 秒超时；
+    /// 3. 响应二进制经 `decode_ag1_response`（循环 XOR + `from_utf8_lossy`）还原后再严格 `serde_json::from_str` 解析。
+    pub async fn call_musics_ag1(
+        &self,
+        payload: &Value,
+        credential: Option<&Credential>,
+    ) -> Result<MusicuRawResponse, String> {
+        let body_str = serde_json::to_string(payload)
+            .map_err(|e| format!("序列化 musics 请求体失败: {e}"))?;
+        let signature = zzc_sign(&body_str);
+        let encoded_body = encode_ag1_request(body_str.as_bytes())?;
+        let url = format!("{MUSICS_U6_ENDPOINT}?sign={signature}&encoding=ag-1");
+
+        // 关闭自动重定向 + 10 秒超时 + 合法 y.qq.com Referer，同时遵守当前网络代理配置
+        let client = self.build_custom_client(10, true, true)?;
+        let mut req = client
+            .post(url)
+            .header(ORIGIN, "https://y.qq.com")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(encoded_body);
+
+        if let Some(cred) = credential {
+            if cred.has_key() {
+                req = req.header(COOKIE, cred.build_cookie_header());
+            }
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("请求 QQ 音乐 AG1 接口失败: {e}"))?;
+
+        let status = resp.status();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("读取 QQ 音乐 AG1 响应失败: {e}"))?;
+        let body_len = bytes.len();
+
+        if !status.is_success() {
+            eprintln!(
+                "[api/client] musics ag-1 non-2xx http={} bytes={body_len}",
+                status.as_u16()
+            );
+            return Err(format!("QQ 音乐 AG1 接口返回 HTTP 状态码 {status}"));
+        }
+
+        if body_len == 0 {
+            eprintln!(
+                "[api/client] musics ag-1 empty response body http={}",
+                status.as_u16()
+            );
+            return Err("QQ 音乐 AG1 接口返回空响应体 (0 bytes)".to_string());
+        }
+
+        let decoded_text = decode_ag1_response(&bytes);
+        let json = match serde_json::from_str::<Value>(&decoded_text) {
+            Ok(val) => val,
+            Err(first_err) => {
+                // 极端情况下若服务端直接回传明文 JSON 错误体，尝试 lossy 明文兜底解析
+                let plain_lossy = String::from_utf8_lossy(&bytes);
+                if plain_lossy.trim_start().starts_with('{') {
+                    serde_json::from_str::<Value>(&plain_lossy).map_err(|_| {
+                        eprintln!(
+                            "[api/client] musics ag-1 invalid json http={} bytes={body_len}: {first_err}",
+                            status.as_u16()
+                        );
+                        format!("解析 QQ 音乐 AG1 响应 JSON 失败: {first_err}")
+                    })?
+                } else {
+                    eprintln!(
+                        "[api/client] musics ag-1 invalid json http={} bytes={body_len}: {first_err}",
+                        status.as_u16()
+                    );
+                    return Err(format!("解析 QQ 音乐 AG1 响应 JSON 失败: {first_err}"));
+                }
+            }
+        };
+
+        Ok(MusicuRawResponse {
+            http_status: status.as_u16(),
+            body_len,
+            json,
+        })
+    }
+
     /// 使用 QQ 互联 OAuth `code` 换取正式 QQ 音乐凭证
     pub async fn exchange_qq_code(&self, code: &str) -> Result<Credential, String> {
         let payload = json!({
@@ -905,7 +995,8 @@ fn parse_login_credential_response(
 }
 
 pub fn is_auth_expired_code(code: i64) -> bool {
-    matches!(code, 1000 | 104401 | 2000 | -1000 | 401)
+    // 明确将 80105 / 2000 归类为业务/签名错误，绝不误判为登录过期而清除账号凭证
+    matches!(code, 1000 | 104401 | -1000 | 401)
 }
 
 fn extract_vip_status(

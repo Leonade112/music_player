@@ -28,6 +28,8 @@ const ACCENT_PALETTE: &[(&str, &str)] = &[
 pub struct ParsedLocalTrack {
     pub summary: TrackSummary,
     pub path: PathBuf,
+    /// 从标准 `REPLAYGAIN_TRACK_GAIN` / `R128_TRACK_GAIN` 标签解析得到的 `(integrated_lufs, sample_peak)`
+    pub tag_loudness: Option<(f32, f32)>,
 }
 
 #[derive(Debug, Default)]
@@ -103,7 +105,17 @@ pub fn parse_local_track(path: &Path) -> Result<ParsedLocalTrack, String> {
         .map_err(|e| format!("无法读取 {}: {e}", path.display()))?
         .read();
 
-    let (title, artist, album, duration_ms, sample_rate, bit_depth, bitrate_kbps, cover_data_url) =
+    let (
+        title,
+        artist,
+        album,
+        duration_ms,
+        sample_rate,
+        bit_depth,
+        bitrate_kbps,
+        cover_data_url,
+        tag_loudness,
+    ) =
         match tagged_result {
             Ok(tagged) => {
                 let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
@@ -141,6 +153,8 @@ pub fn parse_local_track(path: &Path) -> Result<ParsedLocalTrack, String> {
                     Some(format!("data:{mime};base64,{encoded}"))
                 });
 
+                let tag_loudness = extract_replaygain_loudness(&tagged);
+
                 (
                     title,
                     artist,
@@ -150,6 +164,7 @@ pub fn parse_local_track(path: &Path) -> Result<ParsedLocalTrack, String> {
                     bit_depth,
                     bitrate_kbps,
                     cover_data_url,
+                    tag_loudness,
                 )
             }
             Err(_) => (
@@ -157,6 +172,7 @@ pub fn parse_local_track(path: &Path) -> Result<ParsedLocalTrack, String> {
                 "未知歌手".to_string(),
                 "本地音乐".to_string(),
                 0,
+                None,
                 None,
                 None,
                 None,
@@ -202,9 +218,72 @@ pub fn parse_local_track(path: &Path) -> Result<ParsedLocalTrack, String> {
             size_flac: None,
             size_320: None,
             size_128: None,
+            chorus_start_ms: None,
+            volume_gain: None,
+            volume_peak: None,
+            volume_lra: None,
         },
         path: path.to_path_buf(),
+        tag_loudness,
     })
+}
+
+/// 解析标准 `REPLAYGAIN_TRACK_GAIN` / `REPLAYGAIN_TRACK_PEAK` 或 `R128_TRACK_GAIN` 标签，
+/// 换算为统一 EBU R128 `(integrated_lufs, sample_peak)`（ReplayGain 2.0 基准 -18 LUFS，R128 基准 -23 LUFS）。
+fn extract_replaygain_loudness(tagged: &lofty::file::TaggedFile) -> Option<(f32, f32)> {
+    let mut rg_gain_db: Option<f32> = None;
+    let mut rg_peak: Option<f32> = None;
+    let mut r128_gain_db: Option<f32> = None;
+
+    for tag in tagged.tags() {
+        for item in tag.items() {
+            let Some(val_str) = item.value().text() else {
+                continue;
+            };
+            let key_upper = match item.key() {
+                lofty::tag::ItemKey::ReplayGainTrackGain => "REPLAYGAIN_TRACK_GAIN".to_string(),
+                lofty::tag::ItemKey::ReplayGainTrackPeak => "REPLAYGAIN_TRACK_PEAK".to_string(),
+                lofty::tag::ItemKey::Unknown(k) => k.trim().to_ascii_uppercase(),
+                _ => continue,
+            };
+
+            if key_upper == "REPLAYGAIN_TRACK_GAIN" && rg_gain_db.is_none() {
+                rg_gain_db = parse_gain_db_str(val_str);
+            } else if key_upper == "REPLAYGAIN_TRACK_PEAK" && rg_peak.is_none() {
+                rg_peak = val_str
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| v.clamp(0.01, 4.0));
+            } else if key_upper == "R128_TRACK_GAIN" && r128_gain_db.is_none() {
+                if let Ok(q78) = val_str.trim().parse::<i32>() {
+                    r128_gain_db = Some(q78 as f32 / 256.0);
+                }
+            }
+        }
+    }
+
+    let peak = rg_peak.unwrap_or(1.0);
+    if let Some(gain_db) = rg_gain_db {
+        let lufs = (-18.0 - gain_db).clamp(-60.0, 0.0);
+        return Some((lufs, peak));
+    }
+    if let Some(gain_db) = r128_gain_db {
+        let lufs = (-23.0 - gain_db).clamp(-60.0, 0.0);
+        return Some((lufs, peak));
+    }
+    None
+}
+
+fn parse_gain_db_str(raw: &str) -> Option<f32> {
+    let cleaned = raw
+        .trim()
+        .trim_end_matches("dB")
+        .trim_end_matches("db")
+        .trim_end_matches("DB")
+        .trim();
+    cleaned.parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
 fn infer_quality_level(

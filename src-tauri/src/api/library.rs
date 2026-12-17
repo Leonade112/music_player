@@ -755,24 +755,47 @@ pub async fn resolve_track_write_identity(
 }
 
 /// 构造 `music.musicasset.PlaylistDetailWrite` 专用鉴权 `comm`
-/// 携带 `ct: 24`、`cv: 4747474`、`g_tk: hash33(musickey)`、`uin`、`authst`、`tmeLoginType`
-pub fn build_playlist_write_comm(api_client: &QqMusicClient, credential: &Credential) -> Value {
+/// - `dirId == 201`（我喜欢）走 `musics.fcg?encoding=ag-1` 时携带完整网页端字段：
+///   `ct: 24`、`cv: 4747474`、`needNewCode: 1`、`g_tk`、`g_tk_new_20200303`、`uin`、`authst`、`tmeLoginType`
+pub fn build_playlist_write_comm(
+    api_client: &QqMusicClient,
+    credential: &Credential,
+    is_favorites_ag1: bool,
+) -> Value {
     let uin_str = credential.effective_uin_string();
     let g_tk = hash33(&credential.musickey, 5381);
 
-    let mut comm = json!({
-        "ct": 24,
-        "cv": 4747474,
-        "g_tk": g_tk,
-        "uin": uin_str,
-        "authst": credential.musickey,
-        "tmeLoginType": credential.login_type.tme_login_type_str(),
-        "tmeAppID": "qqmusic",
-        "format": "json",
-        "inCharset": "utf-8",
-        "outCharset": "utf-8",
-        "QIMEI36": api_client.qimei(),
-    });
+    let mut comm = if is_favorites_ag1 {
+        json!({
+            "ct": 24,
+            "cv": 4747474,
+            "format": "json",
+            "inCharset": "utf-8",
+            "outCharset": "utf-8",
+            "uin": uin_str,
+            "needNewCode": 1,
+            "g_tk": g_tk,
+            "g_tk_new_20200303": g_tk,
+            "authst": credential.musickey,
+            "tmeLoginType": credential.login_type.tme_login_type_str(),
+            "tmeAppID": "qqmusic",
+            "QIMEI36": api_client.qimei(),
+        })
+    } else {
+        json!({
+            "ct": 24,
+            "cv": 4747474,
+            "g_tk": g_tk,
+            "uin": uin_str,
+            "authst": credential.musickey,
+            "tmeLoginType": credential.login_type.tme_login_type_str(),
+            "tmeAppID": "qqmusic",
+            "format": "json",
+            "inCharset": "utf-8",
+            "outCharset": "utf-8",
+            "QIMEI36": api_client.qimei(),
+        })
+    };
 
     if credential.login_type == LoginType::Wechat {
         if let Some(obj) = comm.as_object_mut() {
@@ -786,7 +809,8 @@ pub fn build_playlist_write_comm(api_client: &QqMusicClient, credential: &Creden
     comm
 }
 
-/// 构造干净的标准 `PlaylistDetailWrite` (`AddSonglist` / `DelSonglist`) 请求体，避免多余字段触发 `code=2001`
+/// 构造干净的标准 `PlaylistDetailWrite` (`AddSonglist` / `DelSonglist`) 请求体：
+/// - `dirId == 201`（我喜欢）严格使用 `{ dirId: 201, v_songInfo: [{ songId, songType }] }`（不含 `tid` 与 `bFmtUtf8`）
 pub fn build_playlist_modify_payload(
     api_client: &QqMusicClient,
     credential: &Credential,
@@ -806,7 +830,7 @@ pub fn build_playlist_modify_payload(
         .collect();
 
     json!({
-        "comm": build_playlist_write_comm(api_client, credential),
+        "comm": build_playlist_write_comm(api_client, credential, dir_id == 201),
         "req_0": {
             "module": "music.musicasset.PlaylistDetailWrite",
             "method": method,
@@ -830,7 +854,7 @@ pub async fn playlist_create(
     }
 
     let payload = json!({
-        "comm": build_playlist_write_comm(api_client, credential),
+        "comm": build_playlist_write_comm(api_client, credential, false),
         "req_0": {
             "module": "music.musicasset.PlaylistBaseWrite",
             "method": "AddPlaylist",
@@ -975,7 +999,9 @@ async fn playlist_modify_songs(
     } else {
         "从歌单移除歌曲"
     };
-    let first_song_id = valid_songs[0].song_id;
+    let use_ag1 = dir_id == 201;
+    let channel = if use_ag1 { "musics-ag1" } else { "musicu" };
+    let first_song = valid_songs[0];
     let payload = build_playlist_modify_payload(api_client, credential, dir_id, &valid_songs, is_add);
 
     const MAX_ATTEMPTS: usize = 3;
@@ -986,11 +1012,18 @@ async fn playlist_modify_songs(
     };
 
     for attempt in 1..=MAX_ATTEMPTS {
-        let raw = match api_client.post_musicu_u6(&payload, Some(credential)).await {
+        let send_res = if use_ag1 {
+            api_client.call_musics_ag1(&payload, Some(credential)).await
+        } else {
+            api_client.post_musicu_u6(&payload, Some(credential)).await
+        };
+
+        let raw = match send_res {
             Ok(r) => r,
             Err(err) => {
                 eprintln!(
-                    "[api/library] {method} dirId={dir_id} songId={first_song_id} attempt={attempt}/{MAX_ATTEMPTS} transport_err={err}"
+                    "[api/library] {method} channel={channel} dirId={dir_id} songId={} songType={} attempt={attempt}/{MAX_ATTEMPTS} transport_err={err}",
+                    first_song.song_id, first_song.song_type
                 );
                 return Err(PlaylistWriteError {
                     code: None,
@@ -1014,9 +1047,11 @@ async fn playlist_modify_songs(
             .and_then(Value::as_i64);
 
         eprintln!(
-            "[api/library] {method} dirId={dir_id} songId={first_song_id} attempt={attempt}/{MAX_ATTEMPTS} top_code={top_code} req_code={req_code} retCode={ret_code:?}"
+            "[api/library] {method} channel={channel} dirId={dir_id} songId={} songType={} attempt={attempt}/{MAX_ATTEMPTS} top_code={top_code} req_code={req_code} retCode={ret_code:?}",
+            first_song.song_id, first_song.song_type
         );
 
+        // 严格三层状态校验：外层 code == 0、业务块 req_0.code == 0、内层 data.retCode == 0
         if top_code == 0 && req_code == 0 && ret_code.unwrap_or(0) == 0 {
             return Ok(());
         }
@@ -1029,7 +1064,10 @@ async fn playlist_modify_songs(
             ret_code.unwrap_or(-1)
         };
 
-        let auth_expired = is_auth_expired_code(top_code) || is_auth_expired_code(req_code);
+        // 严格把 code=80105 / code=2000 归类为业务/签名错误，绝不误判为登录过期
+        let auth_expired = effective_code != 80105
+            && effective_code != 2000
+            && (is_auth_expired_code(top_code) || is_auth_expired_code(req_code));
         last_err = PlaylistWriteError {
             code: Some(effective_code),
             message: format!("{action_name}失败 (code={effective_code})"),
@@ -1118,9 +1156,20 @@ mod tests {
             Some(hash33("W_X_TEST_KEY", 5381))
         );
         assert_eq!(
+            payload.pointer("/comm/g_tk_new_20200303").and_then(Value::as_i64),
+            Some(hash33("W_X_TEST_KEY", 5381))
+        );
+        assert_eq!(
+            payload.pointer("/comm/needNewCode").and_then(Value::as_i64),
+            Some(1)
+        );
+        assert_eq!(
             payload.pointer("/comm/tmeLoginType").and_then(Value::as_str),
             Some("1")
         );
+        assert!(!is_auth_expired_code(80105));
+        assert!(!is_auth_expired_code(2000));
+        assert!(is_auth_expired_code(1000));
         assert_eq!(
             payload.pointer("/req_0/module").and_then(Value::as_str),
             Some("music.musicasset.PlaylistDetailWrite")
@@ -1133,7 +1182,9 @@ mod tests {
             .pointer("/req_0/param")
             .and_then(Value::as_object)
             .expect("param object");
-        assert_eq!(param_obj.len(), 2, "param should only contain dirId and v_songInfo");
+        assert_eq!(param_obj.len(), 2, "dirId=201 param should only contain dirId and v_songInfo");
+        assert!(!param_obj.contains_key("tid"));
+        assert!(!param_obj.contains_key("bFmtUtf8"));
         assert_eq!(param_obj.get("dirId").and_then(Value::as_i64), Some(201));
         assert_eq!(
             payload.pointer("/req_0/param/v_songInfo/0/songId").and_then(Value::as_u64),

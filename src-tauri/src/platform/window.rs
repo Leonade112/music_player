@@ -7,8 +7,8 @@ use crate::platform::win_memory;
 pub const MAIN_WINDOW_LABEL: &str = "main";
 const DEFAULT_WIDTH: f64 = 1080.0;
 const DEFAULT_HEIGHT: f64 = 720.0;
-const MIN_WIDTH: f64 = 880.0;
-const MIN_HEIGHT: f64 = 600.0;
+const MIN_WIDTH: f64 = 900.0;
+const MIN_HEIGHT: f64 = 620.0;
 
 struct WindowCreationGuard {
     state: AppState,

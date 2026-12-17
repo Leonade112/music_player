@@ -21,8 +21,9 @@ use crate::api::radio::{
 use crate::api::recommend::{fetch_home_recommendations, fetch_roam_tracks, HomeRecommendData};
 use crate::api::search::{fetch_hot_search_keys, search_desktop, SearchKind, SearchPageResult};
 use crate::audio::engine::{AudioOutputConfig, AudioPipelineInfo};
+use crate::audio::loudness::LoudnessNormConfig;
 use crate::audio::metadata::{parse_local_track, scan_import_paths};
-use crate::audio::output::AudioDeviceInfo;
+use crate::audio::output::{AudioDeviceInfo, TrackFadeConfig};
 use crate::core::state::{
     AppSnapshot, AppState, PlayMode, QualityLevel, SeekResult, ThemeMode, TrackSummary, UiRoute,
 };
@@ -218,6 +219,33 @@ pub fn audio_set_output_config(
     state: State<'_, AppState>,
 ) -> AppSnapshot {
     state.set_output_config(config, &app)
+}
+
+#[tauri::command]
+pub fn audio_set_loudness_config(
+    config: LoudnessNormConfig,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppSnapshot {
+    state.set_loudness_config(config, &app)
+}
+
+#[tauri::command]
+pub fn audio_set_track_fade_config(
+    config: TrackFadeConfig,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppSnapshot {
+    state.set_track_fade_config(config, &app)
+}
+
+#[tauri::command]
+pub fn app_set_show_chorus_marker(
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppSnapshot {
+    state.set_show_chorus_marker(enabled, &app)
 }
 
 #[tauri::command]

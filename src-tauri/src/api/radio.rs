@@ -1536,6 +1536,10 @@ mod tests {
             size_flac: None,
             size_320: None,
             size_128: None,
+            chorus_start_ms: None,
+            volume_gain: None,
+            volume_peak: None,
+            volume_lra: None,
         };
 
         let mut feedback = RadioFeedbackProfile::default();

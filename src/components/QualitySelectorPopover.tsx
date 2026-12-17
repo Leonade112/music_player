@@ -1,10 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Check } from "lucide-react";
 
 import { useAppStore } from "../stores/useAppStore";
 import type { QualityLevel } from "../types/protocol";
 import { getQualityLabel } from "../utils/format";
 import { QualityBadge } from "./QualityBadge";
+
+const VIEWPORT_PADDING = 10;
 
 interface QualityOption {
   level: QualityLevel;
@@ -36,16 +39,52 @@ export function QualitySelectorPopover({
   const closeTrackMenu = useAppStore((s) => s.closeTrackMenu);
 
   const [open, setOpen] = useState(false);
-  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const [coords, setCoords] = useState({ left: -9999, top: -9999 });
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
 
   const displayedQuality = actualQuality ?? quality;
   const isDowngraded = Boolean(actualQuality && actualQuality !== quality);
+
+  const reposition = useCallback(() => {
+    if (!triggerRef.current || !popoverRef.current) return;
+    const triggerRect = triggerRef.current.getBoundingClientRect();
+    const popRect = popoverRef.current.getBoundingClientRect();
+
+    let left =
+      variant === "immersive"
+        ? triggerRect.left - 8
+        : triggerRect.right - popRect.width + 12;
+    if (left + popRect.width > window.innerWidth - VIEWPORT_PADDING) {
+      left = window.innerWidth - popRect.width - VIEWPORT_PADDING;
+    }
+    if (left < VIEWPORT_PADDING) {
+      left = VIEWPORT_PADDING;
+    }
+
+    let top = triggerRect.top - popRect.height - 10;
+    if (top < VIEWPORT_PADDING) {
+      top = Math.min(
+        window.innerHeight - popRect.height - VIEWPORT_PADDING,
+        triggerRect.bottom + 8,
+      );
+    }
+    setCoords({ left, top: Math.max(VIEWPORT_PADDING, top) });
+  }, [variant]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    reposition();
+  }, [open, reposition, isDowngraded]);
 
   useEffect(() => {
     if (!open) return;
 
     const handleMouseDown = (event: MouseEvent) => {
-      if (wrapRef.current?.contains(event.target as Node)) return;
+      const target = event.target as Node;
+      if (triggerRef.current?.contains(target) || popoverRef.current?.contains(target)) {
+        return;
+      }
       setOpen(false);
     };
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -56,11 +95,13 @@ export function QualitySelectorPopover({
 
     window.addEventListener("mousedown", handleMouseDown);
     window.addEventListener("keydown", handleKeyDown, true);
+    window.addEventListener("resize", reposition);
     return () => {
       window.removeEventListener("mousedown", handleMouseDown);
       window.removeEventListener("keydown", handleKeyDown, true);
+      window.removeEventListener("resize", reposition);
     };
-  }, [open]);
+  }, [open, reposition]);
 
   const handleSelect = (level: QualityLevel) => {
     setOpen(false);
@@ -70,8 +111,9 @@ export function QualitySelectorPopover({
   };
 
   return (
-    <div ref={wrapRef} className={`quality-selector-wrap ${variant}`}>
+    <div className={`quality-selector-wrap ${variant}`}>
       <button
+        ref={triggerRef}
         type="button"
         className={
           variant === "immersive"
@@ -96,52 +138,56 @@ export function QualitySelectorPopover({
         <QualityBadge quality={displayedQuality} />
       </button>
 
-      {open && (
-        <div
-          className={`quality-popover ${variant}`}
-          role="menu"
-          aria-label="音质选择"
-        >
-          <div className="quality-popover-header">
-            <span className="quality-popover-title">优先音质</span>
-            {isDowngraded && actualQuality && (
-              <span className="quality-popover-downgrade">
-                当前歌曲实际以 {getQualityLabel(actualQuality)} 播放
-              </span>
-            )}
-          </div>
+      {open &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            className={`quality-popover ${variant}`}
+            style={{ left: coords.left, top: coords.top }}
+            role="menu"
+            aria-label="音质选择"
+          >
+            <div className="quality-popover-header">
+              <span className="quality-popover-title">优先音质</span>
+              {isDowngraded && actualQuality && (
+                <span className="quality-popover-downgrade">
+                  当前歌曲实际以 {getQualityLabel(actualQuality)} 播放
+                </span>
+              )}
+            </div>
 
-          <div className="quality-popover-list">
-            {QUALITY_OPTIONS.map((opt) => {
-              const selected = quality === opt.level;
-              const isActual = actualQuality === opt.level;
-              return (
-                <button
-                  key={opt.level}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={selected}
-                  className={`quality-option-row ${selected ? "selected" : ""}`}
-                  onClick={() => handleSelect(opt.level)}
-                >
-                  <div className="quality-option-copy">
-                    <div className="quality-option-top">
-                      <span className="quality-option-name">{opt.title}</span>
-                      {isDowngraded && isActual && (
-                        <span className="quality-actual-pill">当前播放</span>
-                      )}
+            <div className="quality-popover-list">
+              {QUALITY_OPTIONS.map((opt) => {
+                const selected = quality === opt.level;
+                const isActual = actualQuality === opt.level;
+                return (
+                  <button
+                    key={opt.level}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    className={`quality-option-row ${selected ? "selected" : ""}`}
+                    onClick={() => handleSelect(opt.level)}
+                  >
+                    <div className="quality-option-copy">
+                      <div className="quality-option-top">
+                        <span className="quality-option-name">{opt.title}</span>
+                        {isDowngraded && isActual && (
+                          <span className="quality-actual-pill">当前播放</span>
+                        )}
+                      </div>
+                      <span className="quality-option-spec">{opt.spec}</span>
                     </div>
-                    <span className="quality-option-spec">{opt.spec}</span>
-                  </div>
-                  <span className="quality-option-check" aria-hidden="true">
-                    {selected && <Check size={14.5} strokeWidth={2.3} />}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
+                    <span className="quality-option-check" aria-hidden="true">
+                      {selected && <Check size={14.5} strokeWidth={2.3} />}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

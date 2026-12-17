@@ -16,14 +16,16 @@ use crate::api::library::{
     sync_online_favorite, verify_track_in_cloud_playlist, UserLibrarySyncData,
 };
 use crate::api::media::{
-    open_first_playable_candidate, resolve_official_media_candidates, TrackQualityHints,
+    fetch_track_enrichment_info, open_first_playable_candidate, resolve_official_media_candidates,
+    TrackQualityHints,
 };
 use crate::api::radio::{
     fetch_radio_tracks, report_official_dislike_best_effort, RoamFetchContext,
 };
 use crate::audio::engine::{AudioEngineHandle, AudioOutputConfig, AudioPipelineInfo};
+use crate::audio::loudness::{official_gain_to_lufs, LoudnessNormConfig};
 use crate::audio::metadata::ParsedLocalTrack;
-use crate::audio::output::AudioDeviceInfo;
+use crate::audio::output::{AudioDeviceInfo, TrackFadeConfig};
 use crate::audio::source::AudioSource;
 use crate::audio::spectrum::SPECTRUM_BANDS;
 use crate::lyric::fetch::fetch_lyrics_for_track;
@@ -161,6 +163,14 @@ pub struct TrackSummary {
     pub size_320: Option<u64>,
     #[serde(default)]
     pub size_128: Option<u64>,
+    #[serde(default)]
+    pub chorus_start_ms: Option<u64>,
+    #[serde(default)]
+    pub volume_gain: Option<f32>,
+    #[serde(default)]
+    pub volume_peak: Option<f32>,
+    #[serde(default)]
+    pub volume_lra: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,6 +248,9 @@ pub struct AppSnapshot {
     pub show_lyric_trans: bool,
     pub show_lyric_roma: bool,
     pub network_proxy: NetworkProxyConfig,
+    pub loudness_norm: LoudnessNormConfig,
+    pub track_fade: TrackFadeConfig,
+    pub show_chorus_marker: bool,
     pub global_hotkeys: GlobalHotkeysState,
     pub active_radio: Option<ActiveRadioSession>,
     pub roam_discovery_mode: RoamDiscoveryMode,
@@ -301,6 +314,10 @@ fn builtin_test_tone_track() -> TrackSummary {
         size_flac: None,
         size_320: None,
         size_128: None,
+        chorus_start_ms: None,
+        volume_gain: None,
+        volume_peak: None,
+        volume_lra: None,
     }
 }
 
@@ -321,6 +338,220 @@ fn local_default_playlist(local_ids: Vec<String>) -> PlaylistSummary {
     }
 }
 
+/// 经典可回退 Fisher-Yates 洗牌队列（仅用于普通歌单/喜欢/专辑/本地曲库，不影响私人漫游/电台严格向前去重逻辑）
+#[derive(Debug, Clone, Default)]
+pub struct ShuffleDeck {
+    pub order: Vec<usize>,
+    pub pos: usize,
+}
+
+impl ShuffleDeck {
+    pub fn clear(&mut self) {
+        self.order.clear();
+        self.pos = 0;
+    }
+
+    pub fn is_valid(&self, queue_len: usize, current_index: Option<usize>) -> bool {
+        if queue_len == 0 {
+            return self.order.is_empty() && self.pos == 0;
+        }
+        if self.order.is_empty() || self.pos >= self.order.len() {
+            return false;
+        }
+        if self.order.iter().any(|&idx| idx >= queue_len) {
+            return false;
+        }
+        if let Some(cur) = current_index {
+            if self.order[self.pos] != cur {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 生成新一轮 Fisher-Yates 洗牌排列：
+    /// - 指定 `anchor_index` 时将其交换置顶到 `order[0]` 并置 `pos = 0`；
+    /// - 指定 `avoid_first`（上一轮最后一首）且 `queue_len > 1` 时确保新轮首曲不重复上一轮末曲。
+    pub fn rebuild<F>(
+        &mut self,
+        queue_len: usize,
+        anchor_index: Option<usize>,
+        avoid_first: Option<usize>,
+        next_rng: &mut F,
+    ) where
+        F: FnMut() -> u64,
+    {
+        if queue_len == 0 {
+            self.clear();
+            return;
+        }
+
+        let mut order: Vec<usize> = (0..queue_len).collect();
+        for i in (1..queue_len).rev() {
+            let j = (next_rng() as usize) % (i + 1);
+            order.swap(i, j);
+        }
+
+        if let Some(anchor) = anchor_index.filter(|&a| a < queue_len) {
+            if let Some(found) = order.iter().position(|&idx| idx == anchor) {
+                order.swap(0, found);
+            }
+        } else if let Some(avoid) = avoid_first {
+            if queue_len > 1 && order[0] == avoid {
+                let swap_idx = 1 + ((next_rng() as usize) % (queue_len - 1));
+                order.swap(0, swap_idx);
+            }
+        }
+
+        self.order = order;
+        self.pos = 0;
+    }
+
+    pub fn ensure_valid<F>(
+        &mut self,
+        queue_len: usize,
+        current_index: Option<usize>,
+        next_rng: &mut F,
+    ) where
+        F: FnMut() -> u64,
+    {
+        if !self.is_valid(queue_len, current_index) {
+            self.rebuild(queue_len, current_index, None, next_rng);
+        }
+    }
+
+    /// 随机模式下一首：整轮内绝不重复；到达末尾时开启新一轮洗牌且新轮首曲 != 刚播完的最后一首
+    pub fn next<F>(
+        &mut self,
+        queue_len: usize,
+        current_index: usize,
+        next_rng: &mut F,
+    ) -> Option<usize>
+    where
+        F: FnMut() -> u64,
+    {
+        if queue_len == 0 {
+            self.clear();
+            return None;
+        }
+        self.ensure_valid(queue_len, Some(current_index), next_rng);
+        if self.pos + 1 < self.order.len() {
+            self.pos += 1;
+            return self.order.get(self.pos).copied();
+        }
+        let last_played = self.order.get(self.pos).copied().unwrap_or(current_index);
+        self.rebuild(queue_len, None, Some(last_played), next_rng);
+        self.order.first().copied()
+    }
+
+    /// 随机模式上一首：若 `pos > 0` 则精准回溯历史；若 `pos == 0` 返回 `None`（由调用方回到当前曲目 0ms 重播）
+    pub fn prev<F>(
+        &mut self,
+        queue_len: usize,
+        current_index: usize,
+        next_rng: &mut F,
+    ) -> Option<usize>
+    where
+        F: FnMut() -> u64,
+    {
+        if queue_len == 0 {
+            self.clear();
+            return None;
+        }
+        self.ensure_valid(queue_len, Some(current_index), next_rng);
+        if self.pos > 0 {
+            self.pos -= 1;
+            self.order.get(self.pos).copied()
+        } else {
+            None
+        }
+    }
+
+    /// 随机模式下手动点播歌单中的 `target_idx`：
+    /// 保留 `0..=pos` 已听历史不动；若 `target_idx` 在未播后段则交换至 `pos + 1`，
+    /// 若已在历史前段则插入至 `pos + 1`，随后 `pos += 1`，确保点播后再按“上一首”精准回到点播前的歌曲。
+    pub fn select_manual_track<F>(
+        &mut self,
+        queue_len: usize,
+        current_index: Option<usize>,
+        target_idx: usize,
+        next_rng: &mut F,
+    ) where
+        F: FnMut() -> u64,
+    {
+        if queue_len == 0 || target_idx >= queue_len {
+            return;
+        }
+        self.ensure_valid(queue_len, current_index, next_rng);
+        if self.order.get(self.pos) == Some(&target_idx) {
+            return;
+        }
+
+        let next_pos = self.pos + 1;
+        if let Some(rel) = self.order[next_pos..].iter().position(|&idx| idx == target_idx) {
+            self.order.swap(next_pos, next_pos + rel);
+            self.pos = next_pos;
+        } else {
+            self.order.insert(next_pos, target_idx);
+            self.pos = next_pos;
+        }
+    }
+
+    /// “下一首播放”插队：队列在 `insert_pos` 插入新元素后，同步平移旧索引并将新曲目插到 `pos + 1`
+    pub fn on_insert_at_next(&mut self, insert_pos: usize) {
+        if self.order.is_empty() {
+            return;
+        }
+        for idx in &mut self.order {
+            if *idx >= insert_pos {
+                *idx += 1;
+            }
+        }
+        let target_slot = (self.pos + 1).min(self.order.len());
+        self.order.insert(target_slot, insert_pos);
+    }
+
+    /// 队列在 `insert_pos` 插入元素（非插队场景）：同步平移旧索引并将新索引追加到洗牌表尾部
+    pub fn on_insert_shifted(&mut self, insert_pos: usize) {
+        if self.order.is_empty() {
+            return;
+        }
+        for idx in &mut self.order {
+            if *idx >= insert_pos {
+                *idx += 1;
+            }
+        }
+        self.order.push(insert_pos);
+    }
+
+    /// 队列移除 `removed_idx` 时同步移除对应洗牌项、修正大于它的索引与 `pos` 游标，杜绝越界
+    pub fn on_remove_at(&mut self, removed_idx: usize) {
+        if self.order.is_empty() {
+            return;
+        }
+        let mut next_order = Vec::with_capacity(self.order.len());
+        let mut removed_before_pos = 0usize;
+        for (i, &idx) in self.order.iter().enumerate() {
+            if idx == removed_idx {
+                if i < self.pos {
+                    removed_before_pos += 1;
+                }
+                continue;
+            }
+            next_order.push(if idx > removed_idx { idx - 1 } else { idx });
+        }
+        self.order = next_order;
+        if self.order.is_empty() {
+            self.pos = 0;
+        } else {
+            self.pos = self
+                .pos
+                .saturating_sub(removed_before_pos)
+                .min(self.order.len() - 1);
+        }
+    }
+}
+
 struct InnerAppState {
     status: PlayerStatus,
     play_mode: PlayMode,
@@ -330,6 +561,7 @@ struct InnerAppState {
     loaded_track_id: Option<String>,
     position_ms: u64,
     queue: Vec<TrackSummary>,
+    shuffle: ShuffleDeck,
     local_tracks: Vec<TrackSummary>,
     favorites_disstid: Option<String>,
     favorites_tracks: Vec<TrackSummary>,
@@ -349,6 +581,9 @@ struct InnerAppState {
     show_lyric_trans: bool,
     show_lyric_roma: bool,
     network_proxy: NetworkProxyConfig,
+    loudness_norm: LoudnessNormConfig,
+    track_fade: TrackFadeConfig,
+    show_chorus_marker: bool,
     global_hotkeys: GlobalHotkeysState,
     current_lyric: Option<LyricDocument>,
     last_smtc_track_id: Option<String>,
@@ -376,6 +611,9 @@ impl InnerAppState {
             .map(|t| CoverPalette::from_fallback_accents(&t.cover_accent, &t.cover_accent_secondary))
             .unwrap_or_default();
 
+        let seed = current_unix_ms() ^ 0x9e37_79b9_7f4a_7c15;
+        let rng_state = if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed };
+
         Self {
             status: PlayerStatus::Paused,
             play_mode: PlayMode::RepeatAll,
@@ -385,6 +623,7 @@ impl InnerAppState {
             loaded_track_id: None,
             position_ms: 0,
             queue,
+            shuffle: ShuffleDeck::default(),
             local_tracks: Vec::new(),
             favorites_disstid: None,
             favorites_tracks: Vec::new(),
@@ -396,7 +635,7 @@ impl InnerAppState {
             active_route: UiRoute::Discover,
             window_geometry: None,
             is_maximized: false,
-            rng_state: 0x9e37_79b9_7f4a_7c15,
+            rng_state,
             auth_record: None,
             auth_validating: false,
             auth_notice: None,
@@ -404,6 +643,9 @@ impl InnerAppState {
             show_lyric_trans: true,
             show_lyric_roma: false,
             network_proxy: NetworkProxyConfig::default(),
+            loudness_norm: LoudnessNormConfig::default(),
+            track_fade: TrackFadeConfig::default(),
+            show_chorus_marker: true,
             global_hotkeys: GlobalHotkeysState::default(),
             current_lyric: None,
             last_smtc_track_id: None,
@@ -429,12 +671,44 @@ impl InnerAppState {
     }
 
     fn next_pseudo_random(&mut self) -> u64 {
-        let mut x = self.rng_state;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.rng_state = x;
-        x
+        next_xorshift64(&mut self.rng_state)
+    }
+
+    fn rebuild_shuffle(&mut self, anchor_index: Option<usize>, avoid_first: Option<usize>) {
+        let queue_len = self.queue.len();
+        let mut rng = self.rng_state;
+        let mut gen = || next_xorshift64(&mut rng);
+        self.shuffle
+            .rebuild(queue_len, anchor_index, avoid_first, &mut gen);
+        self.rng_state = rng;
+    }
+
+    fn select_manual_shuffle(&mut self, target_idx: usize) {
+        let queue_len = self.queue.len();
+        let current = self.current_index;
+        let mut rng = self.rng_state;
+        let mut gen = || next_xorshift64(&mut rng);
+        self.shuffle
+            .select_manual_track(queue_len, current, target_idx, &mut gen);
+        self.rng_state = rng;
+    }
+
+    fn next_shuffle_index(&mut self, current: usize) -> Option<usize> {
+        let queue_len = self.queue.len();
+        let mut rng = self.rng_state;
+        let mut gen = || next_xorshift64(&mut rng);
+        let res = self.shuffle.next(queue_len, current, &mut gen);
+        self.rng_state = rng;
+        res
+    }
+
+    fn prev_shuffle_index(&mut self, current: usize) -> Option<usize> {
+        let queue_len = self.queue.len();
+        let mut rng = self.rng_state;
+        let mut gen = || next_xorshift64(&mut rng);
+        let res = self.shuffle.prev(queue_len, current, &mut gen);
+        self.rng_state = rng;
+        res
     }
 
     fn combined_playlists(&self) -> Vec<PlaylistSummary> {
@@ -502,6 +776,9 @@ impl InnerAppState {
             show_lyric_trans: self.show_lyric_trans,
             show_lyric_roma: self.show_lyric_roma,
             network_proxy: self.network_proxy.clone(),
+            loudness_norm: self.loudness_norm,
+            track_fade: self.track_fade,
+            show_chorus_marker: self.show_chorus_marker,
             global_hotkeys: self.global_hotkeys.clone(),
             active_radio: self.active_radio.clone(),
             roam_discovery_mode: self.roam_discovery_mode,
@@ -984,6 +1261,15 @@ impl AppState {
         if let Some(proxy) = prefs.network_proxy {
             guard.network_proxy = proxy;
         }
+        if let Some(loudness) = prefs.loudness_norm {
+            guard.loudness_norm = loudness.sanitized();
+        }
+        if let Some(fade) = prefs.track_fade {
+            guard.track_fade = fade.sanitized();
+        }
+        if let Some(show_chorus) = prefs.show_chorus_marker {
+            guard.show_chorus_marker = show_chorus;
+        }
         if let Some(mode) = prefs.roam_discovery_mode {
             guard.roam_discovery_mode = mode;
         }
@@ -999,6 +1285,10 @@ impl AppState {
             if !guard.queue.iter().any(|t| t.id == track.id) {
                 guard.queue.push(track);
             }
+        }
+        if guard.play_mode == PlayMode::Shuffle && guard.active_radio.is_none() {
+            let anchor = guard.current_index;
+            guard.rebuild_shuffle(anchor, None);
         }
 
         if let Some(record) = saved_cred {
@@ -1764,10 +2054,45 @@ impl AppState {
         // 切歌时并行预取封面主色调与 QRC/LRC 逐字歌词（切音质重放同曲目时不重复闪烁）
         self.trigger_track_visuals_and_lyric(app, track.clone(), true);
 
+        let track_fade_cfg = self
+            .inner
+            .read()
+            .expect("AppState RwLock poisoned")
+            .track_fade;
+        let official_loudness = track.volume_gain.map(|gain| {
+            (
+                official_gain_to_lufs(gain),
+                track.volume_peak.unwrap_or(0.95),
+            )
+        });
+        let should_fade_out_prev = smooth_fade_out || track_fade_cfg.enabled;
+
+        // 若在线曲目来自精简列表且缺少官方 `volume` 响度或高潮起始点 `chorus_start_ms`，
+        // 后台非阻塞调用 `CgiGetTrackInfo` 补全并即时更新当前曲目状态与精准官方响度
+        if track.source_kind == TrackSourceKind::Online
+            && (track.volume_gain.is_none() || track.chorus_start_ms.is_none())
+        {
+            if let Some(ref song_mid) = track.song_mid {
+                self.spawn_track_enrichment_backfill(
+                    app,
+                    token,
+                    track.id.clone(),
+                    song_mid.clone(),
+                    track.duration_ms,
+                );
+            }
+        }
+
         match track.source_kind {
             TrackSourceKind::Local => {
                 if let Some(path) = track.file_path {
-                    engine.load_and_play(AudioSource::LocalFile(PathBuf::from(path)), track.id, true);
+                    engine.load_and_play(
+                        AudioSource::LocalFile(PathBuf::from(path)),
+                        track.id,
+                        true,
+                        official_loudness,
+                        should_fade_out_prev,
+                    );
                     if let Some(ms) = seek_to_ms {
                         engine.seek(ms);
                     }
@@ -1778,7 +2103,7 @@ impl AppState {
                     duration_secs: ((track.duration_ms / 1_000) as u32).max(24),
                     sample_rate: track.sample_rate.unwrap_or(48_000),
                 };
-                engine.load_and_play(source, track.id, true);
+                engine.load_and_play(source, track.id, true, official_loudness, should_fade_out_prev);
                 if let Some(ms) = seek_to_ms {
                     engine.seek(ms);
                 }
@@ -1799,6 +2124,8 @@ impl AppState {
                             AudioSource::LocalFile(PathBuf::from(cached_path)),
                             track.id,
                             true,
+                            official_loudness,
+                            should_fade_out_prev,
                         );
                         if let Some(ms) = seek_to_ms {
                             engine.seek(ms);
@@ -1807,9 +2134,14 @@ impl AppState {
                     }
                 }
 
-                // 主动“不喜欢”等场景使用 180ms 柔滑渐弱过渡，普通切歌立即停止旧曲
-                if smooth_fade_out {
-                    engine.fade_out_for_switch();
+                // 开启切歌渐进渐出或主动“不喜欢”时，立即对旧曲触发短促柔滑余弦渐弱（与新曲网络解析并行，零额外延迟）
+                if should_fade_out_prev {
+                    let fade_ms = if track_fade_cfg.enabled {
+                        track_fade_cfg.switch_fade_out_ms()
+                    } else {
+                        180
+                    };
+                    engine.fade_out_for_switch(fade_ms);
                 } else {
                     engine.stop();
                 }
@@ -1834,6 +2166,75 @@ impl AppState {
                 });
             }
         }
+    }
+
+    fn spawn_track_enrichment_backfill(
+        &self,
+        app: &AppHandle,
+        token: u64,
+        track_id: String,
+        song_mid: String,
+        duration_ms: u64,
+    ) {
+        let Some(api_client) = app.try_state::<QqMusicClient>() else {
+            return;
+        };
+        let api = api_client.inner().clone();
+        let cred = self.current_credential();
+        let state = self.clone();
+        let app_handle = app.clone();
+
+        tauri::async_runtime::spawn(async move {
+            let Some(info) = fetch_track_enrichment_info(&api, cred.as_ref(), &song_mid).await else {
+                return;
+            };
+            if state.is_quitting() {
+                return;
+            }
+
+            let valid_chorus = info
+                .chorus_start_ms
+                .filter(|&ms| ms > 0 && (duration_ms == 0 || ms < duration_ms));
+
+            let mut changed = false;
+            {
+                let mut guard = state.inner.write().expect("AppState RwLock poisoned");
+                let inner = &mut *guard;
+                for list in [&mut inner.queue, &mut inner.favorites_tracks] {
+                    for t in list.iter_mut() {
+                        if t.id == track_id || t.song_mid.as_deref() == Some(song_mid.as_str()) {
+                            if t.chorus_start_ms.is_none() && valid_chorus.is_some() {
+                                t.chorus_start_ms = valid_chorus;
+                                changed = true;
+                            }
+                            if t.volume_gain.is_none() && info.volume_gain.is_some() {
+                                t.volume_gain = info.volume_gain;
+                                t.volume_peak = info.volume_peak;
+                                t.volume_lra = info.volume_lra;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(gain) = info.volume_gain {
+                let lufs = official_gain_to_lufs(gain);
+                let peak = info.volume_peak.unwrap_or(0.95);
+                if let Some(db) = state.storage() {
+                    let _ = db.upsert_track_loudness(&track_id, lufs, peak, "official");
+                }
+                if state.playback_request_token.load(Ordering::Acquire) == token {
+                    if let Some(engine) = state.engine() {
+                        engine.update_track_official_loudness(track_id, lufs, peak);
+                    }
+                }
+            }
+
+            if changed {
+                state.emit_state_changed(&app_handle);
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1939,6 +2340,13 @@ impl AppState {
             return;
         }
 
+        let official_loudness = track.volume_gain.map(|gain| {
+            (
+                official_gain_to_lufs(gain),
+                track.volume_peak.unwrap_or(0.95),
+            )
+        });
+
         // 若最高可用候选音质本地已命中完整缓存，零流量秒开
         if let Some(top_cand) = candidates.first() {
             let actual_key = audio_cache_key(&song_mid, top_cand.actual_quality);
@@ -1948,6 +2356,8 @@ impl AppState {
                     AudioSource::LocalFile(PathBuf::from(cached_path)),
                     track.id,
                     true,
+                    official_loudness,
+                    false,
                 );
                 if let Some(ms) = seek_to_ms {
                     engine.seek(ms);
@@ -1982,6 +2392,8 @@ impl AppState {
                 AudioSource::LocalFile(PathBuf::from(cached_path)),
                 track.id,
                 true,
+                official_loudness,
+                false,
             );
             if let Some(ms) = seek_to_ms {
                 engine.seek(ms);
@@ -2048,7 +2460,13 @@ impl AppState {
         }
 
         self.mark_track_playback_meta(&track.id, resolved.actual_quality, false, &app);
-        engine.load_and_play(AudioSource::ProgressiveCache(handle), track.id, true);
+        engine.load_and_play(
+            AudioSource::ProgressiveCache(handle),
+            track.id,
+            true,
+            official_loudness,
+            false,
+        );
         if let Some(ms) = seek_to_ms {
             engine.seek(ms);
         }
@@ -2210,6 +2628,9 @@ impl AppState {
         let to_play = {
             let mut guard = self.inner.write().expect("AppState RwLock poisoned");
             if let Some(idx) = guard.queue.iter().position(|t| t.id == track_id) {
+                if guard.play_mode == PlayMode::Shuffle && guard.active_radio.is_none() {
+                    guard.select_manual_shuffle(idx);
+                }
                 guard.current_index = Some(idx);
                 guard.position_ms = 0;
                 guard.status = PlayerStatus::Playing;
@@ -2219,6 +2640,10 @@ impl AppState {
             } else if let Some(local) = guard.local_tracks.iter().find(|t| t.id == track_id).cloned() {
                 guard.queue.push(local.clone());
                 let idx = guard.queue.len() - 1;
+                if guard.play_mode == PlayMode::Shuffle && guard.active_radio.is_none() {
+                    guard.shuffle.on_insert_shifted(idx);
+                    guard.select_manual_shuffle(idx);
+                }
                 guard.current_index = Some(idx);
                 guard.position_ms = 0;
                 guard.status = PlayerStatus::Playing;
@@ -2276,6 +2701,7 @@ impl AppState {
             }
             let chosen = tracks[target_idx].clone();
             guard.queue = tracks;
+            guard.shuffle.clear();
             guard.current_index = Some(target_idx);
             guard.position_ms = 0;
             guard.status = PlayerStatus::Playing;
@@ -2498,12 +2924,14 @@ impl AppState {
             let should_pivot =
                 guard.active_radio.is_some() && guard.consecutive_negative_count >= 2;
 
-            // 移出当前队列中的不喜欢曲目
+            // 移出当前队列中的不喜欢曲目并同步修正洗牌索引
             guard.queue.remove(cur_idx);
+            guard.shuffle.on_remove_at(cur_idx);
 
             let next_action = if should_pivot {
                 // 连跳换风：保留已播历史，清空后续旧批次并准备异步换一批
                 guard.queue.truncate(cur_idx);
+                guard.shuffle.clear();
                 if guard.queue.is_empty() {
                     guard.current_index = None;
                 } else {
@@ -2514,6 +2942,7 @@ impl AppState {
                 guard.position_ms = 0;
                 DislikeNext::PivotOnly
             } else if guard.queue.is_empty() {
+                guard.shuffle.clear();
                 guard.current_index = None;
                 guard.loaded_track_id = None;
                 guard.status = PlayerStatus::Stopped;
@@ -2531,7 +2960,20 @@ impl AppState {
                 guard.position_ms = 0;
                 DislikeNext::PivotOnly
             } else {
-                let next_idx = if cur_idx < guard.queue.len() {
+                let next_idx = if guard.active_radio.is_none()
+                    && guard.play_mode == PlayMode::Shuffle
+                {
+                    if guard.shuffle.order.is_empty() {
+                        guard.rebuild_shuffle(None, None);
+                    }
+                    guard
+                        .shuffle
+                        .order
+                        .get(guard.shuffle.pos)
+                        .copied()
+                        .filter(|&i| i < guard.queue.len())
+                        .unwrap_or(0)
+                } else if cur_idx < guard.queue.len() {
                     cur_idx
                 } else {
                     0
@@ -2596,13 +3038,13 @@ impl AppState {
             }
             DislikeNext::PivotOnly => {
                 if let Some(engine) = self.engine() {
-                    engine.fade_out_for_switch();
+                    engine.fade_out_for_switch(180);
                 }
                 self.trigger_radio_pivot_refill(app, true);
             }
             DislikeNext::None => {
                 if let Some(engine) = self.engine() {
-                    engine.fade_out_for_switch();
+                    engine.fade_out_for_switch(180);
                 }
             }
         }
@@ -2865,8 +3307,27 @@ impl AppState {
                     t.liked = local_liked.contains(&t.id);
                 }
             }
+            let same_queue = guard.active_radio.is_none()
+                && guard.queue.len() == tracks.len()
+                && guard
+                    .queue
+                    .iter()
+                    .zip(tracks.iter())
+                    .all(|(a, b)| a.id == b.id);
+
             let chosen = tracks[target_idx].clone();
-            guard.queue = tracks;
+            if same_queue && guard.play_mode == PlayMode::Shuffle {
+                // 在同一歌单内手动双击点播新歌：保留已听历史 0..=shuffle_pos，使点播后再按“上一首”精准回到原曲
+                guard.queue = tracks;
+                guard.select_manual_shuffle(target_idx);
+            } else {
+                guard.queue = tracks;
+                if guard.play_mode == PlayMode::Shuffle {
+                    guard.rebuild_shuffle(Some(target_idx), None);
+                } else {
+                    guard.shuffle.clear();
+                }
+            }
             guard.current_index = Some(target_idx);
             guard.position_ms = 0;
             guard.status = PlayerStatus::Playing;
@@ -2896,20 +3357,39 @@ impl AppState {
                 Some(track)
             } else {
                 let current_idx = guard.current_index.unwrap_or(0);
+                let track_shuffle =
+                    guard.play_mode == PlayMode::Shuffle && guard.active_radio.is_none();
+                if track_shuffle {
+                    let cur = guard.current_index;
+                    let len = guard.queue.len();
+                    let mut rng = guard.rng_state;
+                    let mut gen = || next_xorshift64(&mut rng);
+                    guard.shuffle.ensure_valid(len, cur, &mut gen);
+                    guard.rng_state = rng;
+                }
                 // 若该曲目已在队列中且不是当前曲目，先移除旧位置再插到下一位
                 if let Some(existing_idx) = guard.queue.iter().position(|t| t.id == track.id) {
                     if existing_idx != current_idx {
                         guard.queue.remove(existing_idx);
+                        if track_shuffle {
+                            guard.shuffle.on_remove_at(existing_idx);
+                        }
                         if existing_idx < current_idx {
                             guard.current_index = Some(current_idx - 1);
                         }
                         let new_cur = guard.current_index.unwrap_or(0);
                         let insert_pos = (new_cur + 1).min(guard.queue.len());
                         guard.queue.insert(insert_pos, track);
+                        if track_shuffle {
+                            guard.shuffle.on_insert_at_next(insert_pos);
+                        }
                     }
                 } else {
                     let insert_pos = (current_idx + 1).min(guard.queue.len());
                     guard.queue.insert(insert_pos, track);
+                    if track_shuffle {
+                        guard.shuffle.on_insert_at_next(insert_pos);
+                    }
                 }
                 None
             }
@@ -2928,6 +3408,12 @@ impl AppState {
             let mut guard = self.inner.write().expect("AppState RwLock poisoned");
             if !guard.queue.iter().any(|t| t.id == BUILTIN_TEST_TRACK_ID) {
                 guard.queue.insert(0, builtin_test_tone_track());
+                if let Some(cur) = guard.current_index {
+                    guard.current_index = Some(cur + 1);
+                }
+                if guard.play_mode == PlayMode::Shuffle && guard.active_radio.is_none() {
+                    guard.shuffle.on_insert_shifted(0);
+                }
             }
         }
         self.play_track_by_id(BUILTIN_TEST_TRACK_ID, app)
@@ -2970,15 +3456,23 @@ impl AppState {
                 (NextAction::Stop, cur_mid_for_seen)
             } else {
                 let current = guard.current_index.unwrap_or(0);
-                let rng = guard.next_pseudo_random();
-                match advance_next_index(
-                    current,
-                    len,
-                    guard.play_mode,
-                    auto_advance,
-                    is_radio_mode,
-                    rng,
-                ) {
+                let decision = if !is_radio_mode && guard.play_mode == PlayMode::Shuffle {
+                    match guard.next_shuffle_index(current) {
+                        Some(next) => NextIndexDecision::PlayIndex(next),
+                        None => NextIndexDecision::StopAtEnd,
+                    }
+                } else {
+                    let rng = guard.next_pseudo_random();
+                    advance_next_index(
+                        current,
+                        len,
+                        guard.play_mode,
+                        auto_advance,
+                        is_radio_mode,
+                        rng,
+                    )
+                };
+                match decision {
                     NextIndexDecision::PlayIndex(next) => {
                         guard.current_index = Some(next);
                         guard.position_ms = 0;
@@ -3020,7 +3514,7 @@ impl AppState {
             }
             NextAction::FetchAndAdvanceRadio => {
                 if let Some(engine) = self.engine() {
-                    engine.fade_out_for_switch();
+                    engine.fade_out_for_switch(180);
                 }
                 self.autoplay_on_refill_ready.store(true, Ordering::Release);
                 if should_pivot {
@@ -3068,13 +3562,32 @@ impl AppState {
                 PrevAction::SeekStart
             } else {
                 let current = guard.current_index.unwrap_or(0);
-                let prev = if current == 0 { len - 1 } else { current - 1 };
-                guard.current_index = Some(prev);
-                guard.position_ms = 0;
-                guard.status = PlayerStatus::Playing;
-                let track = guard.queue[prev].clone();
-                guard.loaded_track_id = Some(track.id.clone());
-                PrevAction::Dispatch(Box::new(track))
+                if guard.active_radio.is_none() && guard.play_mode == PlayMode::Shuffle {
+                    match guard.prev_shuffle_index(current) {
+                        Some(prev) => {
+                            guard.current_index = Some(prev);
+                            guard.position_ms = 0;
+                            guard.status = PlayerStatus::Playing;
+                            let track = guard.queue[prev].clone();
+                            guard.loaded_track_id = Some(track.id.clone());
+                            PrevAction::Dispatch(Box::new(track))
+                        }
+                        None => {
+                            // 位于洗牌表最开头（shuffle_pos == 0）：回到当前曲目 0ms 重播，绝不跳去随机新歌
+                            guard.position_ms = 0;
+                            guard.status = PlayerStatus::Playing;
+                            PrevAction::SeekStart
+                        }
+                    }
+                } else {
+                    let prev = if current == 0 { len - 1 } else { current - 1 };
+                    guard.current_index = Some(prev);
+                    guard.position_ms = 0;
+                    guard.status = PlayerStatus::Playing;
+                    let track = guard.queue[prev].clone();
+                    guard.loaded_track_id = Some(track.id.clone());
+                    PrevAction::Dispatch(Box::new(track))
+                }
             }
         };
 
@@ -3169,7 +3682,16 @@ impl AppState {
     pub fn set_play_mode(&self, mode: PlayMode, app: &AppHandle) -> AppSnapshot {
         {
             let mut guard = self.inner.write().expect("AppState RwLock poisoned");
+            let changed = guard.play_mode != mode;
             guard.play_mode = mode;
+            if mode == PlayMode::Shuffle && guard.active_radio.is_none() {
+                if changed || !guard.shuffle.is_valid(guard.queue.len(), guard.current_index) {
+                    let anchor = guard.current_index;
+                    guard.rebuild_shuffle(anchor, None);
+                }
+            } else if changed {
+                guard.shuffle.clear();
+            }
         }
         if let Some(db) = self.storage() {
             let _ = db.save_play_mode(mode);
@@ -3595,17 +4117,25 @@ impl AppState {
         parsed: Vec<ParsedLocalTrack>,
         app: &AppHandle,
     ) -> (AppSnapshot, usize) {
-        let (added, inserted_summaries) = {
+        let (added, inserted_summaries, tag_loudness_entries) = {
             let mut guard = self.inner.write().expect("AppState RwLock poisoned");
             let mut count = 0usize;
             let mut newly_added = Vec::new();
+            let mut loudness_tags: Vec<(String, f32, f32)> = Vec::new();
 
             for item in parsed {
+                if let Some((lufs, peak)) = item.tag_loudness {
+                    loudness_tags.push((item.summary.id.clone(), lufs, peak));
+                }
                 if !guard.local_tracks.iter().any(|t| t.id == item.summary.id) {
                     newly_added.push(item.summary.clone());
                     guard.local_tracks.push(item.summary.clone());
                     if !guard.queue.iter().any(|t| t.id == item.summary.id) {
+                        let new_idx = guard.queue.len();
                         guard.queue.push(item.summary);
+                        if guard.play_mode == PlayMode::Shuffle && guard.active_radio.is_none() {
+                            guard.shuffle.on_insert_shifted(new_idx);
+                        }
                     }
                     count += 1;
                 }
@@ -3615,13 +4145,18 @@ impl AppState {
                 guard.current_index = Some(0);
             }
 
-            (count, newly_added)
+            (count, newly_added, loudness_tags)
         };
 
-        if !inserted_summaries.is_empty() {
-            if let Some(db) = self.storage() {
+        if let Some(db) = self.storage() {
+            if !inserted_summaries.is_empty() {
                 if let Err(err) = db.upsert_local_tracks(&inserted_summaries) {
                     eprintln!("[storage] persist local tracks failed: {err}");
+                }
+            }
+            for (track_key, lufs, peak) in tag_loudness_entries {
+                if let Err(err) = db.upsert_track_loudness(&track_key, lufs, peak, "tag") {
+                    eprintln!("[storage] persist replaygain loudness failed: {err}");
                 }
             }
         }
@@ -3659,6 +4194,47 @@ impl AppState {
         self.emit_state_changed(app)
     }
 
+    pub fn set_loudness_config(&self, config: LoudnessNormConfig, app: &AppHandle) -> AppSnapshot {
+        let clean = config.sanitized();
+        {
+            let mut guard = self.inner.write().expect("AppState RwLock poisoned");
+            guard.loudness_norm = clean;
+        }
+        if let Some(db) = self.storage() {
+            let _ = db.save_loudness_norm_config(clean);
+        }
+        if let Some(engine) = self.engine() {
+            engine.set_loudness_config(clean);
+        }
+        self.emit_state_changed(app)
+    }
+
+    pub fn set_track_fade_config(&self, config: TrackFadeConfig, app: &AppHandle) -> AppSnapshot {
+        let clean = config.sanitized();
+        {
+            let mut guard = self.inner.write().expect("AppState RwLock poisoned");
+            guard.track_fade = clean;
+        }
+        if let Some(db) = self.storage() {
+            let _ = db.save_track_fade_config(clean);
+        }
+        if let Some(engine) = self.engine() {
+            engine.set_track_fade_config(clean);
+        }
+        self.emit_state_changed(app)
+    }
+
+    pub fn set_show_chorus_marker(&self, enabled: bool, app: &AppHandle) -> AppSnapshot {
+        {
+            let mut guard = self.inner.write().expect("AppState RwLock poisoned");
+            guard.show_chorus_marker = enabled;
+        }
+        if let Some(db) = self.storage() {
+            let _ = db.save_show_chorus_marker(enabled);
+        }
+        self.emit_state_changed(app)
+    }
+
     pub fn reset_audio_engine(&self, app: &AppHandle) -> AppSnapshot {
         if let Some(engine) = self.engine() {
             engine.reset_engine();
@@ -3672,6 +4248,19 @@ impl AppState {
             .map(|e| e.pipeline_info())
             .unwrap_or_default()
     }
+}
+
+fn next_xorshift64(state: &mut u64) -> u64 {
+    let mut x = if *state == 0 {
+        0x9e37_79b9_7f4a_7c15
+    } else {
+        *state
+    };
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
 }
 
 fn current_unix_ms() -> u64 {
@@ -3850,5 +4439,112 @@ mod tests {
             classify_listening_feedback(40_000, 240_000, false, true),
             None
         );
+    }
+
+    #[test]
+    fn fisher_yates_shuffle_deck_no_repeat_backtracks_and_preserves_manual_pick_history() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rng = || next_xorshift64(&mut seed);
+        let len = 10usize;
+        let mut deck = ShuffleDeck::default();
+
+        // 1. 切入随机模式：当前曲目 3 置顶在 order[0]，pos = 0
+        deck.rebuild(len, Some(3), None, &mut rng);
+        assert_eq!(deck.order.len(), len);
+        assert_eq!(deck.pos, 0);
+        assert_eq!(deck.order[0], 3);
+
+        // 2. 整轮听完 10 首绝不重复
+        let mut round1 = vec![deck.order[0]];
+        let mut cur = deck.order[0];
+        for _ in 1..len {
+            cur = deck.next(len, cur, &mut rng).expect("next in round 1");
+            round1.push(cur);
+        }
+        let unique_r1: HashSet<usize> = round1.iter().copied().collect();
+        assert_eq!(unique_r1.len(), len, "first shuffle round must visit every track once");
+
+        // 3. 连续按 4 次“上一首”精准回溯，再按 4 次“下一首”沿原路径走回
+        let mut backtracked = Vec::new();
+        for _ in 0..4 {
+            cur = deck.prev(len, cur, &mut rng).expect("prev backtrack");
+            backtracked.push(cur);
+        }
+        assert_eq!(
+            backtracked,
+            vec![round1[8], round1[7], round1[6], round1[5]],
+            "prev must accurately walk backward through actual playback history"
+        );
+        let mut walked_forward = Vec::new();
+        for _ in 0..4 {
+            cur = deck.next(len, cur, &mut rng).expect("next forward along history");
+            walked_forward.push(cur);
+        }
+        assert_eq!(
+            walked_forward,
+            vec![round1[6], round1[7], round1[8], round1[9]],
+            "next after prev must walk forward along the exact same history path"
+        );
+
+        // 4. 回溯到 pos == 0 后再按“上一首”返回 None（回到当前曲目 0ms，绝不跳去随机新歌）
+        for _ in 0..(len - 1) {
+            cur = deck.prev(len, cur, &mut rng).expect("walk back to start");
+        }
+        assert_eq!(deck.pos, 0);
+        assert_eq!(cur, round1[0]);
+        assert_eq!(deck.prev(len, cur, &mut rng), None);
+
+        // 5. 推进到末尾后再按“下一首”开启新一轮，确保新轮首曲 != 上一轮末曲
+        for _ in 1..len {
+            cur = deck.next(len, cur, &mut rng).expect("advance to end");
+        }
+        let last_of_round1 = cur;
+        let first_of_round2 = deck.next(len, cur, &mut rng).expect("start round 2");
+        assert_eq!(deck.pos, 0);
+        assert_ne!(
+            first_of_round2, last_of_round1,
+            "new shuffle round must not immediately repeat last track of previous round"
+        );
+
+        // 6. 随机模式下手动点播（后段未播曲目 + 前段已播曲目）：保留已听历史，点播后按“上一首”精准回原曲
+        cur = first_of_round2;
+        let second = deck.next(len, cur, &mut rng).expect("second track");
+        cur = second;
+        let unplayed_target = deck.order[deck.pos + 3];
+        deck.select_manual_track(len, Some(cur), unplayed_target, &mut rng);
+        assert_eq!(deck.order[deck.pos], unplayed_target);
+        cur = unplayed_target;
+        assert_eq!(
+            deck.prev(len, cur, &mut rng),
+            Some(second),
+            "prev after manually picking an unplayed track must return to track before pick"
+        );
+        cur = second;
+
+        // 点播已在历史前段的曲目 first_of_round2
+        deck.select_manual_track(len, Some(cur), first_of_round2, &mut rng);
+        assert_eq!(deck.order[deck.pos], first_of_round2);
+        cur = first_of_round2;
+        assert_eq!(
+            deck.prev(len, cur, &mut rng),
+            Some(second),
+            "prev after manually picking a previously played track must return to track before pick"
+        );
+
+        // 7. “下一首播放”插队与队列删除同步修正索引，绝不越界
+        let mut q_len = len + 1;
+        deck.on_insert_at_next(2);
+        assert_eq!(deck.order[deck.pos + 1], 2);
+        let cur_before_remove = deck.order[deck.pos];
+        deck.on_remove_at(2);
+        q_len -= 1;
+        assert!(deck.order.iter().all(|&i| i < q_len));
+        assert!(deck.pos < deck.order.len());
+        let expected_cur = if cur_before_remove > 2 {
+            cur_before_remove - 1
+        } else {
+            cur_before_remove
+        };
+        assert_eq!(deck.order[deck.pos], expected_cur);
     }
 }
